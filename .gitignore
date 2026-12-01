@@ -1,0 +1,15 @@
+# Ignore everything without an extension
+*
+!*/
+!*.*
+
+# Exceptions for extensionless text files
+!Makefile
+!Dockerfile
+!LICENSE
+!README
+!.gitignore
+
+.exe
+.env
+**.log
