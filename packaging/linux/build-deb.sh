@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Builds split Debian packages:
+#   - wifi-auto-login_<ver>_<arch>.deb      (CLI + daemon + TUI; no GUI deps)
+#   - wifi-auto-login-gui_<ver>_<arch>.deb  (Slint GUI + desktop entry)
+#
+# Usage:
+#   ./packaging/linux/build-deb.sh          # package existing release binaries
+#   ./packaging/linux/build-deb.sh --build  # build release binaries first
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+    echo "dpkg-deb is required to build .deb packages." >&2
+    exit 1
+fi
+
+if [ "${1:-}" = "--build" ]; then
+    cargo build --release
+    cargo build --release --manifest-path crates/gui/Cargo.toml
+fi
+
+CLI_BIN="target/release/wifi-auto-login"
+GUI_BIN="crates/gui/target/release/wifi-auto-login-gui"
+for bin in "$CLI_BIN" "$GUI_BIN"; do
+    if [ ! -x "$bin" ]; then
+        echo "Missing release binary: $bin (pass --build or build release targets first)" >&2
+        exit 1
+    fi
+done
+
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+ARCH="$(dpkg --print-architecture)"
+OUT_DIR="dist/deb"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+mkdir -p "$OUT_DIR"
+
+# ---- CLI / daemon / TUI package ----
+CLI_PKG="$STAGE/cli"
+mkdir -p "$CLI_PKG/DEBIAN" "$CLI_PKG/usr/bin"
+cp "$CLI_BIN" "$CLI_PKG/usr/bin/wifi-auto-login"
+chmod 0755 "$CLI_PKG/usr/bin/wifi-auto-login"
+if command -v strip >/dev/null 2>&1; then
+    strip "$CLI_PKG/usr/bin/wifi-auto-login" || true
+fi
+
+cat > "$CLI_PKG/DEBIAN/control" <<EOF
+Package: wifi-auto-login
+Version: $VERSION
+Section: net
+Priority: optional
+Architecture: $ARCH
+Depends: libc6, iproute2
+Recommends: network-manager, systemd
+Maintainer: Wi-Fi Auto-Login Maintainers
+Description: Captive-portal Wi-Fi auto-login CLI, TUI, and daemon
+ Keeps MikroTik-style Wi-Fi captive portals authenticated using sockets
+ bound directly to the physical Wi-Fi interface so VPN/TUN interfaces do
+ not intercept portal traffic.
+EOF
+
+dpkg-deb --build --root-owner-group "$CLI_PKG" "$OUT_DIR/wifi-auto-login_${VERSION}_${ARCH}.deb"
+
+# ---- Slint GUI package ----
+GUI_PKG="$STAGE/gui"
+mkdir -p "$GUI_PKG/DEBIAN" "$GUI_PKG/usr/bin" "$GUI_PKG/usr/share/applications"
+cp "$GUI_BIN" "$GUI_PKG/usr/bin/wifi-auto-login-gui"
+chmod 0755 "$GUI_PKG/usr/bin/wifi-auto-login-gui"
+if command -v strip >/dev/null 2>&1; then
+    strip "$GUI_PKG/usr/bin/wifi-auto-login-gui" || true
+fi
+cp packaging/linux/wifi-auto-login.desktop "$GUI_PKG/usr/share/applications/wifi-auto-login.desktop"
+chmod 0644 "$GUI_PKG/usr/share/applications/wifi-auto-login.desktop"
+
+cat > "$GUI_PKG/DEBIAN/control" <<EOF
+Package: wifi-auto-login-gui
+Version: $VERSION
+Section: net
+Priority: optional
+Architecture: $ARCH
+Depends: wifi-auto-login (= $VERSION), libc6
+Recommends: polkitd | policykit-1, libfontconfig1
+Maintainer: Wi-Fi Auto-Login Maintainers
+Description: Graphical interface for Wi-Fi Auto-Login
+ Unprivileged Slint software-rendered GUI for managing Wi-Fi captive-portal
+ profiles and user/system background daemons.
+EOF
+
+dpkg-deb --build --root-owner-group "$GUI_PKG" "$OUT_DIR/wifi-auto-login-gui_${VERSION}_${ARCH}.deb"
+
+ls -lh "$OUT_DIR"

@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build CLI/daemon release
+        run: cargo build --release
+
+  windows-cross-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Check Windows target
+        run: cargo check --workspace --target x86_64-pc-windows-gnu
+
+  legacy-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+      - uses: dtolnay/rust-toolchain@1.77.2
+        with:
+          targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu
+      - name: Build legacy Windows TUI binaries
+        run: |
+          chmod +x legacy/build-windows.sh
+          LEGACY_TOOLCHAIN=1.77.2 ./legacy/build-windows.sh x86_64
+          LEGACY_TOOLCHAIN=1.77.2 ./legacy/build-windows.sh i686
+
+  gui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test GUI crate
+        run: cargo test --manifest-path crates/gui/Cargo.toml
+      - name: Clippy GUI crate
+        run: cargo clippy --manifest-path crates/gui/Cargo.toml --all-targets -- -D warnings
+      - name: Build GUI release
+        run: cargo build --release --manifest-path crates/gui/Cargo.toml
+      - name: Check GUI binary size
+        run: |
+          SIZE=$(stat -c %s crates/gui/target/release/wifi-auto-login-gui)
+          echo "GUI binary size: $SIZE bytes"
+          test "$SIZE" -le 15728640
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test workspace on macOS
+        run: cargo test --workspace
+      - name: Check GUI on macOS
+        run: cargo check --manifest-path crates/gui/Cargo.toml

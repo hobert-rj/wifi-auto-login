@@ -1,0 +1,43 @@
+# The GUI is intentionally a standalone package, excluded from the CLI/daemon
+# workspace: Slint 1.19 uses edition 2024, which Cargo 1.77 (the Windows 7/8
+# legacy toolchain) cannot parse. Keeping it separate keeps legacy builds working.
+[workspace]
+
+[package]
+name = "wifi-auto-login-gui"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Graphical interface for the Wi-Fi captive-portal auto-login manager"
+
+[[bin]]
+name = "wifi-auto-login-gui"
+path = "src/main.rs"
+
+[dependencies]
+wifi-auto-login-core = { path = "../core" }
+# Software renderer only: no OpenGL, Vulkan, Metal, Qt or WebView.
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "compat-1-2",
+] }
+
+# Slint enumerates system fonts through fontique, which on Linux links
+# fontconfig. Slint does not re-export fontique's `fontconfig-dlopen` feature,
+# so enabling it here (feature unification) makes the build dlopen
+# libfontconfig.so at runtime instead of requiring libfontconfig1-dev headers.
+# This is a build-time feature switch, not an API dependency.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

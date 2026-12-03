@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi Auto-Login
+Comment=Manage MikroTik Wi-Fi hotspot captive-portal credentials and daemon
+Exec=/usr/bin/wifi-auto-login-gui
+Icon=network-wireless
+Terminal=false
+Categories=Network;System;Utility;
+Keywords=wifi;hotspot;captive-portal;mikrotik;
+StartupNotify=true
