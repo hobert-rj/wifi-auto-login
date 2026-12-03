@@ -1,0 +1,1823 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Slint GUI for the Wi-Fi captive-portal auto-login manager.
+//!
+//! The GUI runs unprivileged. Personal profiles are stored in the user's own
+//! config and managed by the per-user daemon without elevation. System-wide
+//! profiles (available only to sudo/admin users) are stored and applied via
+//! fixed elevated CLI helpers (`pkexec` on Linux); passwords never appear in
+//! argv, and the staging file is `0600` and deleted in every path.
+//!
+//! Wi-Fi association and its PSK belong to the operating system. This GUI only
+//! manages captive-portal login profiles.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use wifi_auto_login_core::config::{AppConfig, WifiProfile, MAX_INTERVAL_SEC, MIN_INTERVAL_SEC};
+use wifi_auto_login_core::logging;
+use wifi_auto_login_core::platform;
+use wifi_auto_login_core::portal::{do_login, validate_portal};
+use wifi_auto_login_core::util::{sanitize_display, sanitize_user_input, truncate_display};
+
+slint::include_modules!();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    User,
+    System,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone)]
+struct NetworkEntry {
+    header: String,
+    ssid: String,
+    subtitle: String,
+    scope: Scope,
+    key: Option<String>,
+    connected: bool,
+    selectable: bool,
+}
+
+struct GuiState {
+    can_system_scope: bool,
+    user_config: AppConfig,
+    system_config: Option<AppConfig>,
+    last_system_meta: Option<String>,
+    rows: Vec<NetworkEntry>,
+    selected_scope: Scope,
+    selected_key: Option<String>,
+    selected_ssid: Option<String>,
+    editing_existing: bool,
+    hidden_mode: bool,
+    scanned: Vec<String>,
+    current_ssid: Option<String>,
+    load_error: Option<String>,
+}
+
+impl GuiState {
+    fn new() -> Self {
+        let can_system = platform::can_manage_system_scope();
+        let elevated = platform::is_elevated();
+        let (user_config, system_config, last_system_meta, load_error) = if elevated {
+            match AppConfig::load() {
+                Ok(sys) => (AppConfig::default(), Some(sys), None, None),
+                Err(error) => (AppConfig::default(), None, None, Some(error)),
+            }
+        } else {
+            let sys_meta = if can_system {
+                AppConfig::read_system_metadata_dump()
+            } else {
+                None
+            };
+            let sys_cfg = sys_meta
+                .as_deref()
+                .and_then(|dump| parse_dump(dump).ok());
+            match AppConfig::load() {
+                Ok(user) => (user, sys_cfg, sys_meta, None),
+                Err(error) => (AppConfig::default(), sys_cfg, sys_meta, Some(error)),
+            }
+        };
+
+        Self {
+            can_system_scope: can_system,
+            user_config,
+            system_config,
+            last_system_meta,
+            rows: Vec::new(),
+            selected_scope: if elevated { Scope::System } else { Scope::User },
+            selected_key: None,
+            selected_ssid: None,
+            editing_existing: false,
+            hidden_mode: false,
+            scanned: Vec::new(),
+            current_ssid: None,
+            load_error,
+        }
+    }
+
+    fn config_for(&self, scope: Scope) -> Option<&AppConfig> {
+        match scope {
+            Scope::User => Some(&self.user_config),
+            Scope::System => self.system_config.as_ref(),
+        }
+    }
+
+    fn default_interval(&self) -> u64 {
+        self.user_config.interval_sec
+    }
+}
+
+struct Edit {
+    old_scope: Scope,
+    old_key: Option<String>,
+    target_scope: Scope,
+    ssid: String,
+    username: String,
+    password: String,
+    portal: String,
+    enabled: bool,
+    interval: u64,
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let ui = AppWindow::new()?;
+    let state = Arc::new(Mutex::new(GuiState::new()));
+
+    {
+        let mut state = state.lock().unwrap();
+        ui.set_can_system_scope(state.can_system_scope);
+        let load_error = state.load_error.take();
+        refresh_platform_state(&ui, &mut state);
+        load_into_ui(&ui, &mut state);
+        if let Some(error) = load_error {
+            show_alert(&ui, AlertKind::Error, &error);
+        }
+    }
+
+    refresh_logs_into_ui(&ui);
+    register_callbacks(&ui, Arc::clone(&state));
+    let _timer = start_background_refresh_timer(&ui, Arc::clone(&state));
+    spawn_scan(&ui, Arc::clone(&state), false);
+
+    ui.run()
+}
+
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+const LOG_TAIL_LINES: usize = 200;
+const LOG_LINE_CHARS: usize = 400;
+
+/// Keeps activity logs and daemon status fresh automatically without manual
+/// refresh buttons.
+fn start_background_refresh_timer(
+    ui: &AppWindow,
+    state: Arc<Mutex<GuiState>>,
+) -> slint::Timer {
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(2500),
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_busy() {
+                return;
+            }
+            refresh_logs_into_ui(&ui);
+            let mut state = state.lock().unwrap();
+            if state.can_system_scope && !platform::is_elevated() {
+                let meta = AppConfig::read_system_metadata_dump();
+                if meta != state.last_system_meta {
+                    if let Some(ref dump) = meta {
+                        if let Ok(cfg) = parse_dump(dump) {
+                            state.system_config = Some(cfg);
+                            refresh_rows(&ui, &mut state);
+                        }
+                    }
+                    state.last_system_meta = meta;
+                }
+            }
+            refresh_daemon_badges(&ui, &state);
+        },
+    );
+    timer
+}
+
+fn refresh_logs_into_ui(ui: &AppWindow) {
+    let user_log = logging::read_log_tail(LOG_TAIL_BYTES).unwrap_or_default();
+    let sys_log = if platform::get_log_path() != platform::get_system_log_path() {
+        logging::read_system_log_tail(LOG_TAIL_BYTES).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let combined = match (user_log.trim().is_empty(), sys_log.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => user_log,
+        (true, false) => sys_log,
+        (false, false) => format!("--- Personal ---\n{}\n\n--- System ---\n{}", user_log, sys_log),
+    };
+
+    apply_log_text(ui, &combined);
+}
+
+fn apply_log_text(ui: &AppWindow, text: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(LOG_TAIL_LINES);
+    let rendered = lines[start..]
+        .iter()
+        .map(|line| truncate_display(&sanitize_display(line), LOG_LINE_CHARS))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if ui.get_log_text().as_str() == rendered {
+        return;
+    }
+    let follow = ui.get_log_follow();
+    ui.set_log_text(rendered.into());
+    if follow {
+        ui.invoke_scroll_log_bottom();
+    }
+}
+
+fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
+    let weak = ui.as_weak();
+    let state_select = Arc::clone(&state);
+    ui.on_select(move |index| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let mut state = state_select.lock().unwrap();
+        select_row(&ui, &mut state, index);
+    });
+
+    let weak = ui.as_weak();
+    let state_hidden = Arc::clone(&state);
+    ui.on_new_hidden_network(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let mut state = state_hidden.lock().unwrap();
+        clear_editor(&ui, &mut state);
+        state.hidden_mode = true;
+        ui.set_hidden_mode(true);
+        show_alert(
+            &ui,
+            AlertKind::Info,
+            "Add hidden network: type the SSID, then fill in the portal details.",
+        );
+    });
+
+    let weak = ui.as_weak();
+    let state_scan = Arc::clone(&state);
+    ui.on_scan(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        spawn_scan(&ui, Arc::clone(&state_scan), true);
+    });
+
+    let weak = ui.as_weak();
+    let state_save = Arc::clone(&state);
+    ui.on_save(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (edit, user_cfg, system_cfg, can_system, current_ssid) = {
+            let state = state_save.lock().unwrap();
+            (
+                Edit {
+                    old_scope: state.selected_scope,
+                    old_key: state.selected_key.clone(),
+                    target_scope: if ui.get_edit_system_scope() {
+                        Scope::System
+                    } else {
+                        Scope::User
+                    },
+                    ssid: ui.get_edit_ssid().to_string(),
+                    username: ui.get_edit_username().to_string(),
+                    password: ui.get_edit_password().to_string(),
+                    portal: ui.get_edit_portal().to_string(),
+                    enabled: ui.get_edit_enabled(),
+                    interval: ui.get_interval_sec().max(0) as u64,
+                },
+                state.user_config.clone(),
+                state.system_config.clone(),
+                state.can_system_scope,
+                state.current_ssid.clone(),
+            )
+        };
+
+        if edit.target_scope == Scope::System && !can_system {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                "Administrator or sudo privileges are required for system-wide profiles.",
+            );
+            return;
+        }
+
+        let ssid = sanitize_user_input(&edit.ssid, true);
+        let key = ssid.to_lowercase();
+
+        // Validate inputs synchronously before spawning elevation or I/O.
+        let source_for_password = match edit.old_scope {
+            Scope::User => Some(user_cfg.clone()),
+            Scope::System => system_cfg.clone(),
+        };
+        let target_base_preview = match edit.target_scope {
+            Scope::User => user_cfg.clone(),
+            Scope::System => system_cfg.clone().unwrap_or_default(),
+        };
+
+        if let Err(error) = validate_and_build_config(
+            &target_base_preview,
+            source_for_password.as_ref(),
+            &edit,
+            current_ssid.as_deref(),
+            edit.target_scope == Scope::System && system_cfg.is_none(),
+        ) {
+            show_alert(&ui, AlertKind::Error, &error);
+            return;
+        }
+
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Saving profile...");
+
+        let weak = ui.as_weak();
+        let state = Arc::clone(&state_save);
+        std::thread::spawn(move || {
+            let result = persist_profile_edit(
+                edit,
+                user_cfg,
+                system_cfg,
+                source_for_password,
+                current_ssid.as_deref(),
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok((next_user, next_system, saved_scope, msg)) => {
+                        let mut state = state.lock().unwrap();
+                        state.user_config = next_user;
+                        if let Some(sys) = next_system {
+                            state.last_system_meta = sys.render_redacted_dump().ok();
+                            state.system_config = Some(sys);
+                        }
+                        state.selected_scope = saved_scope;
+                        state.selected_key = Some(key.clone());
+                        state.selected_ssid = Some(ssid.clone());
+                        state.hidden_mode = false;
+                        state.editing_existing = true;
+                        ui.set_hidden_mode(false);
+                        refresh_rows(&ui, &mut state);
+                        load_profile(&ui, &mut state, saved_scope, &key);
+                        show_alert(&ui, AlertKind::Success, &msg);
+                    }
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_delete = Arc::clone(&state);
+    ui.on_delete_profile(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (scope, key, mut next_cfg, can_system) = {
+            let state = state_delete.lock().unwrap();
+            let Some(key) = state.selected_key.clone() else {
+                show_alert(&ui, AlertKind::Error, "Select a saved network first.");
+                return;
+            };
+            let Some(cfg) = state.config_for(state.selected_scope).cloned() else {
+                show_alert(&ui, AlertKind::Error, "System profiles are not loaded.");
+                return;
+            };
+            (state.selected_scope, key, cfg, state.can_system_scope)
+        };
+
+        if scope == Scope::System && !can_system {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                "Administrator or sudo privileges are required to remove system-wide profiles.",
+            );
+            return;
+        }
+        if next_cfg.profiles.remove(&key).is_none() {
+            show_alert(&ui, AlertKind::Error, "The selected profile no longer exists.");
+            return;
+        }
+
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Deleting profile...");
+        let weak = ui.as_weak();
+        let state = Arc::clone(&state_delete);
+        std::thread::spawn(move || {
+            let result = match scope {
+                Scope::User => next_cfg.save().map(|_| "Profile deleted.".to_string()),
+                Scope::System => save_system_config(&next_cfg),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok(msg) => {
+                        let mut state = state.lock().unwrap();
+                        match scope {
+                            Scope::User => state.user_config = next_cfg,
+                            Scope::System => state.system_config = Some(next_cfg),
+                        }
+                        refresh_rows(&ui, &mut state);
+                        clear_editor(&ui, &mut state);
+                        show_alert(&ui, AlertKind::Success, msg.trim());
+                    }
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_test = Arc::clone(&state);
+    ui.on_test_login(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (scope, base, current_ssid) = {
+            let state = state_test.lock().unwrap();
+            let base = state
+                .selected_key
+                .as_ref()
+                .and_then(|key| state.config_for(state.selected_scope)?.profiles.get(key))
+                .cloned();
+            (state.selected_scope, base, state.current_ssid.clone())
+        };
+
+        let ssid = sanitize_user_input(&ui.get_edit_ssid(), true);
+        if ssid.is_empty() {
+            show_alert(&ui, AlertKind::Error, "Select a network first.");
+            return;
+        }
+        if !is_connected_to(current_ssid.as_deref(), &ssid) {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                &format!(
+                    "Connect to \"{}\" first. Portal login can only be tested on the connected network.",
+                    ssid
+                ),
+            );
+            return;
+        }
+
+        let typed_pw = ui.get_edit_password().to_string();
+        let use_system_helper = scope == Scope::System && typed_pw.is_empty();
+        let profile = if use_system_helper {
+            match base {
+                Some(profile) => profile,
+                None => {
+                    show_alert(&ui, AlertKind::Error, "Save the system profile first.");
+                    return;
+                }
+            }
+        } else {
+            match profile_from_editor(&ui, base.as_ref()) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    show_alert(&ui, AlertKind::Error, &error);
+                    return;
+                }
+            }
+        };
+
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Testing portal login...");
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let result = if use_system_helper {
+                run_helper(&["--test", profile.ssid.as_str()])
+                    .map(|output| output.trim().to_string())
+            } else if do_login(&profile) {
+                Ok("Portal login successful.".to_string())
+            } else {
+                Err("Login failed. Check the portal URL and credentials.".to_string())
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok(message) => show_alert(&ui, AlertKind::Success, &message),
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_interval = Arc::clone(&state);
+    ui.on_apply_interval(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let interval = ui.get_interval_sec().max(0) as u64;
+        if !(MIN_INTERVAL_SEC..=MAX_INTERVAL_SEC).contains(&interval) {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                &format!(
+                    "Check interval must be between {} and {} seconds.",
+                    MIN_INTERVAL_SEC, MAX_INTERVAL_SEC
+                ),
+            );
+            return;
+        }
+
+        let (mut user_cfg, system_cfg) = {
+            let state = state_interval.lock().unwrap();
+            (state.user_config.clone(), state.system_config.clone())
+        };
+        user_cfg.interval_sec = interval;
+
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Updating check interval...");
+        let weak = ui.as_weak();
+        let state = Arc::clone(&state_interval);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(AppConfig, Option<AppConfig>), String> {
+                user_cfg.save()?;
+                let next_sys = if let Some(mut sys) = system_cfg {
+                    sys.interval_sec = interval;
+                    save_system_config(&sys)?;
+                    Some(sys)
+                } else {
+                    None
+                };
+                Ok((user_cfg, next_sys))
+            })();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok((u, s)) => {
+                        let mut state = state.lock().unwrap();
+                        state.user_config = u;
+                        if let Some(sys) = s {
+                            state.system_config = Some(sys);
+                        }
+                        show_alert(
+                            &ui,
+                            AlertKind::Success,
+                            &format!("Check interval updated to {} seconds.", interval),
+                        );
+                    }
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_daemon = Arc::clone(&state);
+    ui.on_toggle_daemon(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (need_user, need_system, can_system, user_running, system_running) = {
+            let state = state_daemon.lock().unwrap();
+            let has_user_enabled = state.user_config.profiles.values().any(|p| p.enabled);
+            let has_sys_enabled = state.can_system_scope
+                && state
+                    .system_config
+                    .as_ref()
+                    .map(|c| c.profiles.values().any(|p| p.enabled))
+                    .unwrap_or(false);
+            (
+                has_user_enabled || !has_sys_enabled,
+                has_sys_enabled,
+                state.can_system_scope,
+                platform::is_user_daemon_running(),
+                platform::is_system_daemon_running(),
+            )
+        };
+        let stopping = if can_system {
+            user_running || system_running
+        } else {
+            user_running
+        };
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if !stopping && !need_system {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                "Per-user background service is not available on Windows yet; save a system-wide profile instead.",
+            );
+            return;
+        }
+
+        set_busy(&ui, true);
+        show_alert(
+            &ui,
+            AlertKind::Info,
+            if stopping {
+                "Stopping background service..."
+            } else {
+                "Starting background service..."
+            },
+        );
+        let weak = ui.as_weak();
+        let state = Arc::clone(&state_daemon);
+        std::thread::spawn(move || {
+            let result = orchestrate_daemon(
+                stopping,
+                can_system,
+                need_user,
+                need_system,
+                user_running,
+                system_running,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                let mut state = state.lock().unwrap();
+                refresh_platform_state(&ui, &mut state);
+                refresh_rows(&ui, &mut state);
+                match result {
+                    Ok(message) => show_alert(&ui, AlertKind::Success, message.trim()),
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_detect = Arc::clone(&state);
+    ui.on_detect_portal(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (current_ssid, ssid) = {
+            let state = state_detect.lock().unwrap();
+            (
+                state.current_ssid.clone(),
+                sanitize_user_input(&ui.get_edit_ssid(), true),
+            )
+        };
+        if ssid.is_empty() {
+            show_alert(&ui, AlertKind::Error, "Select a network first.");
+            return;
+        }
+        if !is_connected_to(current_ssid.as_deref(), &ssid) {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                &format!(
+                    "Connect to \"{}\" first, then auto-detect the portal.",
+                    ssid
+                ),
+            );
+            return;
+        }
+
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Detecting the portal gateway...");
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let portal = platform::get_default_gateway_url();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                if portal.is_empty() {
+                    show_alert(
+                        &ui,
+                        AlertKind::Error,
+                        "Could not detect a portal URL. Enter it manually.",
+                    );
+                } else {
+                    ui.set_edit_portal(portal.into());
+                    show_alert(&ui, AlertKind::Success, "Portal URL detected.");
+                }
+            });
+        });
+    });
+}
+
+fn orchestrate_daemon(
+    stopping: bool,
+    can_system: bool,
+    need_user: bool,
+    need_system: bool,
+    user_running: bool,
+    system_running: bool,
+) -> Result<String, String> {
+    if stopping {
+        let mut messages = Vec::new();
+        if user_running {
+            messages.push(run_cli(&["--daemon-stop"])?);
+        }
+        if can_system && system_running {
+            messages.push(run_helper(&["--daemon-stop"])?);
+        }
+        return Ok(messages.join(" "));
+    }
+
+    let mut messages = Vec::new();
+    if need_user && !user_running {
+        messages.push(run_cli(&["--daemon-start"])?);
+    }
+    if can_system && need_system && !system_running {
+        messages.push(run_helper(&["--daemon-start"])?);
+    }
+    if messages.is_empty() {
+        Ok("Background service is already running.".to_string())
+    } else {
+        Ok(messages.join(" "))
+    }
+}
+
+fn persist_profile_edit(
+    edit: Edit,
+    mut user_cfg: AppConfig,
+    system_cfg: Option<AppConfig>,
+    source_for_password: Option<AppConfig>,
+    current_ssid: Option<&str>,
+) -> Result<(AppConfig, Option<AppConfig>, Scope, String), String> {
+    let mut loaded_sys = if edit.target_scope == Scope::System && system_cfg.is_none() {
+        Some(load_system_config()?)
+    } else {
+        system_cfg
+    };
+
+    let target_base = match edit.target_scope {
+        Scope::User => user_cfg.clone(),
+        Scope::System => loaded_sys.clone().unwrap_or_default(),
+    };
+
+    let next_target = validate_and_build_config(
+        &target_base,
+        source_for_password.as_ref(),
+        &edit,
+        current_ssid,
+        false,
+    )?;
+
+    let message = match edit.target_scope {
+        Scope::User => {
+            next_target.save()?;
+            user_cfg = next_target;
+            "Saved personal profile.".to_string()
+        }
+        Scope::System => {
+            let msg = save_system_config(&next_target)?;
+            loaded_sys = Some(next_target);
+            msg
+        }
+    };
+
+    if edit.old_scope != edit.target_scope {
+        if let Some(old_key) = &edit.old_key {
+            match edit.old_scope {
+                Scope::User => {
+                    if user_cfg.profiles.remove(old_key).is_some() {
+                        user_cfg.save()?;
+                    }
+                }
+                Scope::System => {
+                    if let Some(mut sys) = loaded_sys.take() {
+                        if sys.profiles.remove(old_key).is_some() {
+                            save_system_config(&sys)?;
+                        }
+                        loaded_sys = Some(sys);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((user_cfg, loaded_sys, edit.target_scope, message))
+}
+
+fn load_into_ui(ui: &AppWindow, state: &mut GuiState) {
+    refresh_rows(ui, state);
+    if state.hidden_mode {
+        return;
+    }
+    if let Some(ssid) = state.current_ssid.clone() {
+        if let Some(index) = row_index_for_ssid(state, &ssid) {
+            select_row(ui, state, index);
+            return;
+        }
+    }
+    if let Some(index) = state
+        .rows
+        .iter()
+        .position(|row| row.header.is_empty() && row.key.is_some())
+    {
+        select_row(ui, state, index as i32);
+        return;
+    }
+    clear_editor(ui, state);
+}
+
+fn refresh_platform_state(ui: &AppWindow, state: &mut GuiState) {
+    let current = platform::get_current_ssid().filter(|ssid| is_valid_ssid(ssid));
+    state.current_ssid = current;
+    ui.set_current_ssid(state.current_ssid.clone().unwrap_or_default().into());
+    refresh_daemon_badges(ui, state);
+}
+
+fn refresh_daemon_badges(ui: &AppWindow, state: &GuiState) {
+    let user_running = platform::is_user_daemon_running();
+    let system_running = platform::is_system_daemon_running();
+    ui.set_daemon_running(user_running || system_running);
+    ui.set_service_button_running(if state.can_system_scope {
+        user_running || system_running
+    } else {
+        user_running
+    });
+
+    let (badge, detail) = match (user_running, system_running) {
+        (true, true) => (
+            "Service running · Personal + System",
+            "Your personal service and the system-wide service are active.",
+        ),
+        (true, false) => (
+            "Service running · Personal",
+            "Active while your desktop session is in the foreground.",
+        ),
+        (false, true) => (
+            "Service running · System",
+            if state.can_system_scope {
+                "System-wide service is active for all users."
+            } else {
+                "System-wide service is active. Start your personal service to run personal profiles."
+            },
+        ),
+        (false, false) => (
+            "Service stopped",
+            if state.can_system_scope {
+                "Start the background service to auto-login enabled profiles."
+            } else {
+                "Start the background service to auto-login your personal profiles."
+            },
+        ),
+    };
+    ui.set_daemon_status(badge.into());
+    ui.set_daemon_detail(detail.into());
+}
+
+fn refresh_rows(ui: &AppWindow, state: &mut GuiState) {
+    state.rows = build_rows(state);
+    let index = find_selected_row(state);
+    ui.set_selected_index(index);
+    let rows: Vec<NetworkRow> = state
+        .rows
+        .iter()
+        .map(|entry| NetworkRow {
+            header: entry.header.clone().into(),
+            ssid: entry.ssid.clone().into(),
+            subtitle: entry.subtitle.clone().into(),
+            connected: entry.connected,
+            selectable: entry.selectable,
+        })
+        .collect();
+    ui.set_networks(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+fn format_profile_subtitle(profile: &WifiProfile, scope: Scope) -> String {
+    let scope_label = match scope {
+        Scope::User => "Personal",
+        Scope::System => "System",
+    };
+    let paused = if profile.enabled { "" } else { " · Paused" };
+    if profile.username.is_empty() {
+        format!("{}{}", scope_label, paused)
+    } else {
+        format!("{} · {}{}", profile.username, scope_label, paused)
+    }
+}
+
+fn build_rows(state: &GuiState) -> Vec<NetworkEntry> {
+    let mut rows = vec![header_row("CURRENT")];
+
+    let mut current_match: Option<(Scope, String)> = None;
+    match state.current_ssid.as_deref() {
+        Some(ssid) => {
+            if let Some(key) = profile_key_for_ssid(&state.user_config, ssid) {
+                let profile = &state.user_config.profiles[&key];
+                current_match = Some((Scope::User, key.clone()));
+                rows.push(NetworkEntry {
+                    header: String::new(),
+                    ssid: ssid.to_string(),
+                    subtitle: format_profile_subtitle(profile, Scope::User),
+                    scope: Scope::User,
+                    key: Some(key),
+                    connected: true,
+                    selectable: true,
+                });
+            } else if let Some(sys) = &state.system_config {
+                if let Some(key) = profile_key_for_ssid(sys, ssid) {
+                    let profile = &sys.profiles[&key];
+                    current_match = Some((Scope::System, key.clone()));
+                    rows.push(NetworkEntry {
+                        header: String::new(),
+                        ssid: ssid.to_string(),
+                        subtitle: format_profile_subtitle(profile, Scope::System),
+                        scope: Scope::System,
+                        key: Some(key),
+                        connected: true,
+                        selectable: true,
+                    });
+                } else {
+                    rows.push(NetworkEntry {
+                        header: String::new(),
+                        ssid: ssid.to_string(),
+                        subtitle: "Connected · not saved".to_string(),
+                        scope: Scope::User,
+                        key: None,
+                        connected: true,
+                        selectable: true,
+                    });
+                }
+            } else {
+                rows.push(NetworkEntry {
+                    header: String::new(),
+                    ssid: ssid.to_string(),
+                    subtitle: "Connected · not saved".to_string(),
+                    scope: Scope::User,
+                    key: None,
+                    connected: true,
+                    selectable: true,
+                });
+            }
+        }
+        None => rows.push(NetworkEntry {
+            header: String::new(),
+            ssid: "Not connected".to_string(),
+            subtitle: "Connect in your operating system".to_string(),
+            scope: Scope::User,
+            key: None,
+            connected: false,
+            selectable: false,
+        }),
+    }
+
+    let mut saved_entries: Vec<(String, u8, NetworkEntry)> = Vec::new();
+    for (key, profile) in &state.user_config.profiles {
+        if current_match
+            .as_ref()
+            .map(|(s, k)| *s == Scope::User && k == key)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        saved_entries.push((
+            profile.ssid.to_lowercase(),
+            0,
+            NetworkEntry {
+                header: String::new(),
+                ssid: profile.ssid.clone(),
+                subtitle: format_profile_subtitle(profile, Scope::User),
+                scope: Scope::User,
+                key: Some(key.clone()),
+                connected: false,
+                selectable: true,
+            },
+        ));
+    }
+    if let Some(sys) = &state.system_config {
+        for (key, profile) in &sys.profiles {
+            if current_match
+                .as_ref()
+                .map(|(s, k)| *s == Scope::System && k == key)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            saved_entries.push((
+                profile.ssid.to_lowercase(),
+                1,
+                NetworkEntry {
+                    header: String::new(),
+                    ssid: profile.ssid.clone(),
+                    subtitle: format_profile_subtitle(profile, Scope::System),
+                    scope: Scope::System,
+                    key: Some(key.clone()),
+                    connected: false,
+                    selectable: true,
+                },
+            ));
+        }
+    }
+    saved_entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    if !saved_entries.is_empty() {
+        rows.push(header_row("SAVED"));
+        for (_, _, entry) in saved_entries {
+            rows.push(entry);
+        }
+    }
+
+    let available: Vec<&String> = state
+        .scanned
+        .iter()
+        .filter(|ssid| {
+            !is_connected_to(state.current_ssid.as_deref(), ssid)
+                && profile_key_for_ssid(&state.user_config, ssid).is_none()
+                && state
+                    .system_config
+                    .as_ref()
+                    .and_then(|sys| profile_key_for_ssid(sys, ssid))
+                    .is_none()
+        })
+        .collect();
+    if !available.is_empty() {
+        rows.push(header_row("AVAILABLE"));
+        for ssid in available {
+            rows.push(NetworkEntry {
+                header: String::new(),
+                ssid: ssid.clone(),
+                subtitle: "Not saved".to_string(),
+                scope: Scope::User,
+                key: None,
+                connected: false,
+                selectable: true,
+            });
+        }
+    }
+
+    rows
+}
+
+fn header_row(title: &str) -> NetworkEntry {
+    NetworkEntry {
+        header: title.to_string(),
+        ssid: String::new(),
+        subtitle: String::new(),
+        scope: Scope::User,
+        key: None,
+        connected: false,
+        selectable: false,
+    }
+}
+
+fn find_selected_row(state: &GuiState) -> i32 {
+    if state.hidden_mode {
+        return -1;
+    }
+    if let Some(key) = &state.selected_key {
+        if let Some(index) = state
+            .rows
+            .iter()
+            .position(|row| row.scope == state.selected_scope && row.key.as_deref() == Some(key))
+        {
+            return index as i32;
+        }
+    }
+    if let Some(ssid) = &state.selected_ssid {
+        if let Some(index) = state
+            .rows
+            .iter()
+            .position(|row| row.header.is_empty() && row.ssid.eq_ignore_ascii_case(ssid))
+        {
+            return index as i32;
+        }
+    }
+    -1
+}
+
+fn row_index_for_ssid(state: &GuiState, ssid: &str) -> Option<i32> {
+    state
+        .rows
+        .iter()
+        .position(|row| row.header.is_empty() && row.ssid.eq_ignore_ascii_case(ssid))
+        .map(|index| index as i32)
+}
+
+fn select_row(ui: &AppWindow, state: &mut GuiState, index: i32) -> bool {
+    let Some(entry) = state.rows.get(index as usize).cloned() else {
+        return false;
+    };
+    if !entry.header.is_empty() || !entry.selectable {
+        return false;
+    }
+
+    state.selected_ssid = Some(entry.ssid.clone());
+    state.selected_scope = entry.scope;
+    state.hidden_mode = false;
+    ui.set_hidden_mode(false);
+    ui.set_selected_index(index);
+
+    match entry.key {
+        Some(key) => {
+            state.selected_key = Some(key.clone());
+            load_profile(ui, state, entry.scope, &key);
+        }
+        None => {
+            state.selected_key = None;
+            state.editing_existing = false;
+            ui.set_editing_existing(false);
+            ui.set_edit_system_scope(false);
+            ui.set_edit_enabled(true);
+            ui.set_edit_ssid(entry.ssid.into());
+            ui.set_edit_username("".into());
+            ui.set_edit_password("".into());
+            ui.set_edit_portal("".into());
+            ui.set_interval_sec(state.default_interval() as i32);
+        }
+    }
+    true
+}
+
+fn load_profile(ui: &AppWindow, state: &mut GuiState, scope: Scope, key: &str) {
+    let Some(profile) = state.config_for(scope).and_then(|c| c.profiles.get(key)).cloned() else {
+        return;
+    };
+    state.selected_scope = scope;
+    state.selected_key = Some(key.to_string());
+    state.selected_ssid = Some(profile.ssid.clone());
+    state.editing_existing = true;
+    ui.set_editing_existing(true);
+    ui.set_edit_system_scope(scope == Scope::System);
+    ui.set_edit_enabled(profile.enabled);
+    ui.set_edit_ssid(profile.ssid.into());
+    ui.set_edit_username(profile.username.into());
+    ui.set_edit_password(profile.password.into());
+    ui.set_edit_portal(profile.portal_host.into());
+    ui.set_interval_sec(state.default_interval() as i32);
+}
+
+fn clear_editor(ui: &AppWindow, state: &mut GuiState) {
+    state.selected_scope = Scope::User;
+    state.selected_key = None;
+    state.selected_ssid = None;
+    state.hidden_mode = false;
+    state.editing_existing = false;
+    ui.set_selected_index(-1);
+    ui.set_hidden_mode(false);
+    ui.set_editing_existing(false);
+    ui.set_edit_system_scope(false);
+    ui.set_edit_enabled(true);
+    ui.set_edit_ssid("".into());
+    ui.set_edit_username("".into());
+    ui.set_edit_password("".into());
+    ui.set_edit_portal("".into());
+    ui.set_interval_sec(state.default_interval() as i32);
+}
+
+fn profile_from_editor(ui: &AppWindow, base: Option<&WifiProfile>) -> Result<WifiProfile, String> {
+    let ssid = sanitize_user_input(&ui.get_edit_ssid(), true);
+    if ssid.is_empty() {
+        return Err("SSID is required.".to_string());
+    }
+    if ssid.chars().count() > 128 {
+        return Err("SSID is too long (max 128 characters).".to_string());
+    }
+
+    let username = sanitize_user_input(&ui.get_edit_username(), true);
+    if username.is_empty() {
+        return Err("Username is required.".to_string());
+    }
+    if username.chars().count() > 256 {
+        return Err("Username is too long (max 256 characters).".to_string());
+    }
+
+    let mut portal = sanitize_user_input(&ui.get_edit_portal(), true);
+    if portal.is_empty() {
+        portal = platform::get_default_gateway_url();
+    }
+    if portal.is_empty() {
+        return Err("Portal URL is required (auto-detect failed).".to_string());
+    }
+    if portal.chars().count() > 512 {
+        return Err("Portal URL is too long (max 512 characters).".to_string());
+    }
+    validate_portal(&portal).map_err(|error| format!("Invalid portal URL: {}", error))?;
+
+    let typed = ui.get_edit_password().to_string();
+    if typed.chars().any(char::is_control) {
+        return Err("Password cannot contain control characters.".to_string());
+    }
+    let password = if typed.is_empty() {
+        match base {
+            Some(existing) if !existing.password.is_empty() => existing.password.clone(),
+            _ => return Err("Password is required to test a new network.".to_string()),
+        }
+    } else {
+        typed
+    };
+
+    Ok(WifiProfile {
+        ssid,
+        username,
+        password,
+        portal_host: portal,
+        enabled: ui.get_edit_enabled(),
+    })
+}
+
+fn validate_and_build_config(
+    target_base: &AppConfig,
+    source_for_password: Option<&AppConfig>,
+    edit: &Edit,
+    current_ssid: Option<&str>,
+    skip_duplicate_check: bool,
+) -> Result<AppConfig, String> {
+    let ssid = sanitize_user_input(&edit.ssid, true);
+    if ssid.is_empty() {
+        return Err("SSID is required.".to_string());
+    }
+    if ssid.chars().count() > 128 {
+        return Err("SSID is too long (max 128 characters).".to_string());
+    }
+
+    let username = sanitize_user_input(&edit.username, true);
+    if username.is_empty() {
+        return Err("Username is required.".to_string());
+    }
+    if username.chars().count() > 256 {
+        return Err("Username is too long (max 256 characters).".to_string());
+    }
+
+    if !(MIN_INTERVAL_SEC..=MAX_INTERVAL_SEC).contains(&edit.interval) {
+        return Err(format!(
+            "Interval must be between {} and {} seconds.",
+            MIN_INTERVAL_SEC, MAX_INTERVAL_SEC
+        ));
+    }
+
+    let mut portal = sanitize_user_input(&edit.portal, true);
+    if portal.is_empty() {
+        if !is_connected_to(current_ssid, &ssid) {
+            return Err(
+                "Gateway URL is required. Connect to this network to auto-detect it.".to_string(),
+            );
+        }
+        portal = platform::get_default_gateway_url();
+    }
+    if portal.is_empty() {
+        return Err("Portal URL is required (auto-detect failed).".to_string());
+    }
+    if portal.chars().count() > 512 {
+        return Err("Portal URL is too long (max 512 characters).".to_string());
+    }
+    validate_portal(&portal).map_err(|error| format!("Invalid portal URL: {}", error))?;
+
+    let key = ssid.to_lowercase();
+    let same_scope_same_key =
+        edit.old_scope == edit.target_scope && edit.old_key.as_deref() == Some(key.as_str());
+    if !skip_duplicate_check && !same_scope_same_key && target_base.profiles.contains_key(&key) {
+        return Err(format!("A profile for '{}' already exists in that scope.", ssid));
+    }
+
+    if edit.password.chars().any(char::is_control) {
+        return Err("Password cannot contain control characters.".to_string());
+    }
+    let password = if edit.password.is_empty() {
+        let existing = edit
+            .old_key
+            .as_ref()
+            .and_then(|old_key| source_for_password.and_then(|c| c.profiles.get(old_key)));
+        match existing {
+            Some(existing) if edit.target_scope == Scope::System || !existing.password.is_empty() => {
+                existing.password.clone()
+            }
+            Some(_) => {
+                return Err(
+                    "Enter the password to move this system profile to Personal.".to_string(),
+                )
+            }
+            None => return Err("Password is required for a new network.".to_string()),
+        }
+    } else {
+        edit.password.clone()
+    };
+
+    let mut next = target_base.clone();
+    if edit.old_scope == edit.target_scope {
+        if let Some(old_key) = &edit.old_key {
+            next.profiles.remove(old_key);
+        }
+    }
+    next.profiles.insert(
+        key,
+        WifiProfile {
+            ssid,
+            username,
+            password,
+            portal_host: portal,
+            enabled: edit.enabled,
+        },
+    );
+    next.interval_sec = edit.interval;
+    Ok(next)
+}
+
+fn spawn_scan(ui: &AppWindow, state: Arc<Mutex<GuiState>>, announce_status: bool) {
+    if announce_status {
+        set_busy(ui, true);
+        show_alert(ui, AlertKind::Info, "Scanning for Wi-Fi networks...");
+    }
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let ssids = platform::scan_visible_ssids();
+        let current = platform::get_current_ssid().filter(|ssid| is_valid_ssid(ssid));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if announce_status {
+                set_busy(&ui, false);
+            }
+            let mut state = state.lock().unwrap();
+            state.current_ssid = current;
+            ui.set_current_ssid(state.current_ssid.clone().unwrap_or_default().into());
+            state.scanned = dedupe_ssids(ssids);
+            refresh_rows(&ui, &mut state);
+            if announce_status {
+                let count = state.scanned.len();
+                if count == 0 {
+                    show_alert(&ui, AlertKind::Error, "No Wi-Fi networks found.");
+                } else {
+                    show_alert(
+                        &ui,
+                        AlertKind::Success,
+                        &format!("Found {} network(s). Pick one from the list.", count),
+                    );
+                }
+            }
+        });
+    });
+}
+
+fn show_alert(ui: &AppWindow, kind: AlertKind, text: &str) {
+    ui.set_alert_text(text.into());
+    ui.set_alert_error(kind == AlertKind::Error);
+    ui.set_alert_success(kind == AlertKind::Success);
+    ui.set_alert_visible(true);
+}
+
+fn set_busy(ui: &AppWindow, busy: bool) {
+    ui.set_busy(busy);
+}
+
+fn is_valid_ssid(ssid: &str) -> bool {
+    !ssid.trim().is_empty() && ssid.chars().count() <= 128 && !ssid.chars().any(char::is_control)
+}
+
+fn is_connected_to(current_ssid: Option<&str>, ssid: &str) -> bool {
+    current_ssid.map(|current| current == ssid).unwrap_or(false)
+}
+
+fn profile_key_for_ssid(config: &AppConfig, ssid: &str) -> Option<String> {
+    config
+        .profiles
+        .iter()
+        .find(|(_, profile)| profile.ssid.eq_ignore_ascii_case(ssid))
+        .map(|(key, _)| key.clone())
+}
+
+fn dedupe_ssids(ssids: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for ssid in ssids {
+        if ssid.is_empty() || ssid.chars().count() > 128 || ssid.chars().any(char::is_control) {
+            continue;
+        }
+        if seen.insert(ssid.to_lowercase()) {
+            unique.push(ssid);
+        }
+    }
+    unique.sort_by_key(|left| left.to_lowercase());
+    unique
+}
+
+fn cli_binary() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("WIFI_AUTO_LOGIN_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!("WIFI_AUTO_LOGIN_CLI={:?} is not a file", path));
+    }
+
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let directory = executable
+        .parent()
+        .ok_or_else(|| "cannot locate the GUI directory".to_string())?;
+    let name = if cfg!(windows) {
+        "wifi-auto-login.exe"
+    } else {
+        "wifi-auto-login"
+    };
+    let candidate = directory.join(name);
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(format!(
+            "{} was not found next to the GUI; install both binaries together",
+            candidate.display()
+        ))
+    }
+}
+
+fn run_cli(args: &[&str]) -> Result<String, String> {
+    let cli = cli_binary()?;
+    let output = Command::new(&cli)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run {}: {}", cli.display(), error))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("helper exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+
+    String::from_utf8(output.stdout).map_err(|_| "helper output is not UTF-8".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn pkexec_binary() -> Result<PathBuf, String> {
+    let path = PathBuf::from("/usr/bin/pkexec");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err("pkexec was not found at /usr/bin/pkexec; install polkit".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_helper(args: &[&str]) -> Result<String, String> {
+    if platform::is_elevated() {
+        return run_cli(args);
+    }
+    let cli = cli_binary()?;
+    let output = Command::new(pkexec_binary()?)
+        .arg(&cli)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run pkexec: {}", error))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("helper exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+
+    String::from_utf8(output.stdout).map_err(|_| "helper output is not UTF-8".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_helper(args: &[&str]) -> Result<String, String> {
+    if platform::is_elevated() {
+        return run_cli(args);
+    }
+    Err(
+        "System mode elevation from an unprivileged GUI is not available on this platform yet. Run the GUI or CLI as administrator."
+            .to_string(),
+    )
+}
+
+fn load_system_config() -> Result<AppConfig, String> {
+    let dump = run_helper(&["--dump-config"])?;
+    parse_dump(&dump)
+}
+
+fn save_system_config(config: &AppConfig) -> Result<String, String> {
+    let directory = private_stage_dir()?;
+    let stage = directory.join("config.ini");
+
+    let result = (|| {
+        config.save_plaintext_to(&stage)?;
+        let stage = stage
+            .to_str()
+            .ok_or_else(|| "staging path is not valid UTF-8".to_string())?;
+        run_helper(&["--apply-config", stage])
+    })();
+
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
+
+fn private_stage_dir() -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+
+    for _ in 0..16 {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            ^ u128::from(COUNTER.fetch_add(1, Ordering::Relaxed));
+        let directory = base.join(format!(
+            "wifi-auto-login-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("cannot create {:?}: {}", directory, error)),
+        }
+    }
+
+    Err("cannot create a private staging directory".to_string())
+}
+
+fn parse_dump(dump: &str) -> Result<AppConfig, String> {
+    let mut config = AppConfig::default();
+    let mut dump_version: Option<&str> = None;
+
+    for line in dump.lines() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("wifi-auto-login-dump") => {
+                let version = fields.next().ok_or("dump is missing a version")?;
+                if version != "1" && version != "2" {
+                    return Err(format!("unsupported dump version '{}'", version));
+                }
+                if fields.next().is_some() {
+                    return Err("dump version header has extra fields".to_string());
+                }
+                dump_version = Some(version);
+            }
+            Some("interval") => {
+                let value = fields.next().ok_or("dump interval is missing")?;
+                if fields.next().is_some() {
+                    return Err("dump interval has extra fields".to_string());
+                }
+                config.interval_sec = value
+                    .parse()
+                    .map_err(|_| format!("invalid interval '{}'", value))?;
+            }
+            Some("profile") => {
+                let ssid = fields.next().ok_or("dump profile is missing SSID")?;
+                let username = fields.next().ok_or("dump profile is missing username")?;
+                let portal = fields.next().ok_or("dump profile is missing portal")?;
+                let enabled = match (dump_version, fields.next()) {
+                    (_, Some(flag)) => match flag {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("invalid profile enabled flag '{}'", flag)),
+                    },
+                    (Some("1") | None, None) => true,
+                    (Some("2"), None) => return Err("dump profile is missing enabled flag".to_string()),
+                    _ => true,
+                };
+                if fields.next().is_some() {
+                    return Err("dump profile has extra fields".to_string());
+                }
+                if ssid.is_empty()
+                    || ssid.chars().count() > 128
+                    || ssid.chars().any(char::is_control)
+                {
+                    return Err("dump contains an invalid SSID".to_string());
+                }
+                if username.chars().count() > 256 || username.chars().any(char::is_control) {
+                    return Err("dump contains an invalid username".to_string());
+                }
+                if portal.chars().count() > 512 || portal.chars().any(char::is_control) {
+                    return Err("dump contains an invalid portal URL".to_string());
+                }
+                validate_portal(portal)
+                    .map_err(|error| format!("dump has an invalid portal URL: {}", error))?;
+                let key = ssid.to_lowercase();
+                if config.profiles.contains_key(&key) {
+                    return Err(format!("dump contains duplicate profile '{}'", ssid));
+                }
+                config.profiles.insert(
+                    key,
+                    WifiProfile {
+                        ssid: ssid.to_string(),
+                        username: username.to_string(),
+                        password: String::new(),
+                        portal_host: portal.to_string(),
+                        enabled,
+                    },
+                );
+            }
+            Some("") | None => {}
+            Some(other) => return Err(format!("unknown dump record '{}'", other)),
+        }
+    }
+
+    if dump_version.is_none() {
+        return Err("dump is missing the version header".to_string());
+    }
+    if !(MIN_INTERVAL_SEC..=MAX_INTERVAL_SEC).contains(&config.interval_sec) {
+        return Err("dump interval is out of range".to_string());
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_edit(ssid: &str, password: &str) -> Edit {
+        Edit {
+            old_scope: Scope::User,
+            old_key: None,
+            target_scope: Scope::User,
+            ssid: ssid.to_string(),
+            username: "alice".to_string(),
+            password: password.to_string(),
+            portal: "http://10.0.0.1".to_string(),
+            enabled: true,
+            interval: 15,
+        }
+    }
+
+    fn config_with(ssid: &str, password: &str) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.profiles.insert(
+            ssid.to_lowercase(),
+            WifiProfile {
+                ssid: ssid.to_string(),
+                username: "alice".to_string(),
+                password: password.to_string(),
+                portal_host: "http://10.0.0.1".to_string(),
+                enabled: true,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn dump_round_trips_redacted_profiles() {
+        let dump =
+            "wifi-auto-login-dump\t2\ninterval\t30\nprofile\tOffice\talice\thttp://10.0.0.1\tfalse\n";
+        let config = parse_dump(dump).unwrap();
+        assert_eq!(config.interval_sec, 30);
+        let profile = config.profiles.get("office").unwrap();
+        assert_eq!(profile.ssid, "Office");
+        assert_eq!(profile.username, "alice");
+        assert_eq!(profile.portal_host, "http://10.0.0.1");
+        assert!(profile.password.is_empty());
+        assert!(!profile.enabled);
+    }
+
+    #[test]
+    fn dump_rejects_bad_records() {
+        assert!(parse_dump("").is_err());
+        assert!(parse_dump("wifi-auto-login-dump\t3\n").is_err());
+        assert!(parse_dump("wifi-auto-login-dump\t1\nprofile\tA\tu\thttp://x\ttrue\tz\n").is_err());
+        assert!(parse_dump("wifi-auto-login-dump\t1\nprofile\tA\tu\tftp://x\n").is_err());
+        assert!(parse_dump(
+            "wifi-auto-login-dump\t1\nprofile\tA\tu\thttp://x\nprofile\ta\tv\thttp://y\n"
+        )
+        .is_err());
+        assert!(parse_dump("wifi-auto-login-dump\t1\ninterval\t1\n").is_err());
+        assert!(parse_dump("wifi-auto-login-dump\t1\nnonsense\t1\n").is_err());
+    }
+
+    #[test]
+    fn new_profile_requires_a_password() {
+        let config = AppConfig::default();
+        let error =
+            validate_and_build_config(&config, None, &sample_edit("Office", ""), None, false)
+                .unwrap_err();
+        assert!(error.contains("Password"));
+    }
+
+    #[test]
+    fn new_profile_is_saved() {
+        let config = AppConfig::default();
+        let next =
+            validate_and_build_config(&config, None, &sample_edit("Office", "secret"), None, false)
+                .unwrap();
+        let profile = next.profiles.get("office").unwrap();
+        assert_eq!(profile.password, "secret");
+        assert_eq!(profile.username, "alice");
+        assert!(profile.enabled);
+        assert_eq!(next.interval_sec, 15);
+    }
+
+    #[test]
+    fn empty_password_keeps_the_existing_secret() {
+        let base = config_with("Office", "old-secret");
+        let mut edit = sample_edit("Office", "");
+        edit.old_key = Some("office".to_string());
+        let next = validate_and_build_config(&base, Some(&base), &edit, None, false).unwrap();
+        assert_eq!(next.profiles.get("office").unwrap().password, "old-secret");
+    }
+
+    #[test]
+    fn renaming_keeps_the_existing_secret() {
+        let base = config_with("Office", "old-secret");
+        let mut edit = sample_edit("Office 2", "");
+        edit.old_key = Some("office".to_string());
+        let next = validate_and_build_config(&base, Some(&base), &edit, None, false).unwrap();
+        assert!(!next.profiles.contains_key("office"));
+        assert_eq!(
+            next.profiles.get("office 2").unwrap().password,
+            "old-secret"
+        );
+    }
+
+    #[test]
+    fn duplicate_ssid_is_rejected() {
+        let base = config_with("Office", "old-secret");
+        let error =
+            validate_and_build_config(&base, None, &sample_edit("office", "new"), None, false)
+                .unwrap_err();
+        assert!(error.contains("already exists"));
+    }
+
+    #[test]
+    fn interval_and_portal_are_validated() {
+        let config = AppConfig::default();
+        let mut edit = sample_edit("Office", "secret");
+        edit.interval = 1;
+        assert!(validate_and_build_config(&config, None, &edit, None, false).is_err());
+
+        let mut edit = sample_edit("Office", "secret");
+        edit.portal = "http://bad host".to_string();
+        assert!(validate_and_build_config(&config, None, &edit, None, false).is_err());
+    }
+
+    #[test]
+    fn blank_portal_requires_the_connected_network() {
+        let config = AppConfig::default();
+        let mut edit = sample_edit("Office", "secret");
+        edit.portal = "".to_string();
+
+        let error =
+            validate_and_build_config(&config, None, &edit, Some("Cafe"), false).unwrap_err();
+        assert!(error.contains("Gateway URL"));
+    }
+
+    #[test]
+    fn portal_actions_match_the_connected_ssid_exactly() {
+        assert!(is_connected_to(Some("Office"), "Office"));
+        assert!(!is_connected_to(Some("Office"), "office"));
+        assert!(!is_connected_to(None, "Office"));
+    }
+
+    #[test]
+    fn scanned_ssids_are_deduplicated_and_sorted() {
+        let scanned = vec![
+            "Office".to_string(),
+            "office".to_string(),
+            "Cafe".to_string(),
+            "".to_string(),
+            "Cafe".to_string(),
+        ];
+        assert_eq!(dedupe_ssids(scanned), vec!["Cafe", "Office"]);
+    }
+
+    #[test]
+    fn user_inputs_are_gently_sanitized_and_validated() {
+        let config = AppConfig::default();
+        let mut edit = sample_edit("  Office Wi-Fi\n", " p@ss word ");
+        edit.username = "  alice+1@corp \r".to_string();
+        edit.portal = "  http://10.0.0.1/\t ".to_string();
+
+        let next = validate_and_build_config(&config, None, &edit, None, false).unwrap();
+        let profile = next.profiles.get("office wi-fi").unwrap();
+        assert_eq!(profile.ssid, "Office Wi-Fi");
+        assert_eq!(profile.username, "alice+1@corp");
+        assert_eq!(profile.password, " p@ss word ");
+        assert_eq!(profile.portal_host, "http://10.0.0.1/");
+
+        let mut empty_user = sample_edit("Office", "secret");
+        empty_user.username = "   ".to_string();
+        assert!(validate_and_build_config(&config, None, &empty_user, None, false).is_err());
+
+        let mut bad_pass = sample_edit("Office", "bad\npass");
+        bad_pass.username = "alice".to_string();
+        assert!(validate_and_build_config(&config, None, &bad_pass, None, false).is_err());
+    }
+}

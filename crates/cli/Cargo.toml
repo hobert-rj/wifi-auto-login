@@ -1,0 +1,13 @@
+[package]
+name = "wifi-auto-login"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI, daemon and terminal UI for the Wi-Fi captive-portal auto-login manager"
+
+[[bin]]
+name = "wifi-auto-login"
+path = "src/main.rs"
+
+[dependencies]
+wifi-auto-login-core = { path = "../core" }

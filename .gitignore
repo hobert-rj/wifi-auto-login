@@ -13,3 +13,6 @@
 .exe
 .env
 **.log
+
+target/
+dist/
