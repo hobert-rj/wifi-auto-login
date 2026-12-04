@@ -73,6 +73,27 @@ pub fn get_current_ssid() -> Option<String> {
     None
 }
 
+pub fn is_ssid_redacted() -> bool {
+    if get_current_ssid().is_some() {
+        return false;
+    }
+    if get_wifi_local_ip().is_some() {
+        return true;
+    }
+    let device = wifi_device();
+    if let Some(text) = run_tool("ipconfig", &["getsummary", &device]) {
+        if text.contains("<redacted>") {
+            return true;
+        }
+    }
+    if let Some(text) = run_tool("networksetup", &["-getairportnetwork", &device]) {
+        if text.contains("<redacted>") {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_profiler_current_ssid(text: &str) -> Option<String> {
     let mut in_current = false;
     let mut current_indent = 0usize;

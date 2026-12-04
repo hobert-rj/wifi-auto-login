@@ -1,4 +1,9 @@
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    clippy::upper_case_acronyms,
+    dead_code
+)]
 
 pub type BOOL = i32;
 
@@ -109,6 +114,20 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn IsUserAnAdmin() -> BOOL;
+}
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    pub fn WTSQueryUserToken(SessionId: u32, phToken: *mut isize) -> BOOL;
+}
+
+#[link(name = "userenv")]
+extern "system" {
+    pub fn GetUserProfileDirectoryW(
+        hToken: isize,
+        lpProfileDir: *mut u16,
+        lpcchSize: *mut u32,
+    ) -> BOOL;
 }
 
 #[link(name = "crypt32")]
@@ -277,5 +296,29 @@ pub fn is_active_console_session() -> bool {
             return true;
         }
         current == active
+    }
+}
+
+/// Returns the profile directory (e.g. `C:\Users\alice`) of the user logged into
+/// the active interactive console session. Only succeeds when called from
+/// `NT AUTHORITY\SYSTEM`.
+pub fn active_console_user_profile_dir() -> Option<std::path::PathBuf> {
+    unsafe {
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id == u32::MAX {
+            return None;
+        }
+        let mut token: isize = 0;
+        if WTSQueryUserToken(session_id, &mut token) == 0 || token == 0 {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let ok = GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &mut size);
+        CloseHandle(token);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(from_wide(&buffer)))
     }
 }

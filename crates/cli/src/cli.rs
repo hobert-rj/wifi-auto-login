@@ -7,7 +7,8 @@
 //!     wifi-auto-login --save-profile Office alice
 //!     echo "$PASSWORD" | wifi-auto-login --save-profile Office alice
 
-use std::io::IsTerminal;
+use std::fs::OpenOptions;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 use wifi_auto_login_core::config::{AppConfig, WifiProfile};
@@ -15,7 +16,7 @@ use wifi_auto_login_core::logging;
 use wifi_auto_login_core::network;
 use wifi_auto_login_core::platform;
 use wifi_auto_login_core::portal::{do_login, is_logged_in, validate_portal};
-use wifi_auto_login_core::util::{sanitize_display, sanitize_user_input};
+use wifi_auto_login_core::util::{base64_encode, sanitize_display, sanitize_user_input};
 
 pub fn run(args: &[String]) {
     if args.len() <= 1 {
@@ -34,9 +35,11 @@ pub fn run(args: &[String]) {
         "--install" => install(args),
         "--save-profile" => save_profile_command(args),
         "--delete-profile" => delete_profile(args),
-        "--apply-config" => apply_config(args),
+        "--apply-config" => apply_or_merge_config(args, false),
+        "--merge-config" => apply_or_merge_config(args, true),
         "--dump-config" => dump_config(),
         "--dump-log" => dump_log(),
+        "--helper-out" => run_helper_captured(args),
         "--status" => print_status(),
         "--test" => test_login(args.get(2).map(String::as_str)),
         "--tui" => crate::tui::run(),
@@ -275,12 +278,13 @@ fn delete_profile(args: &[String]) {
     }
 }
 
-/// Applies a plaintext staging file as the full profile set. The caller (GUI)
-/// creates the stage with 0600 permissions and deletes it afterwards; the helper
-/// never deletes a caller-supplied path.
-fn apply_config(args: &[String]) {
+/// Applies or merges a plaintext staging file. The caller (GUI) creates the
+/// stage with 0600 permissions and deletes it afterwards; the helper never
+/// deletes a caller-supplied path.
+fn apply_or_merge_config(args: &[String], merge: bool) {
     if args.len() <= 2 {
-        eprintln!("Usage: wifi-auto-login --apply-config <staged-config>");
+        let flag = if merge { "--merge-config" } else { "--apply-config" };
+        eprintln!("Usage: wifi-auto-login {} <staged-config>", flag);
         std::process::exit(1);
     }
 
@@ -309,7 +313,12 @@ fn apply_config(args: &[String]) {
         eprintln!("Warning: {}", warning);
     }
 
-    if let Err(error) = config.apply_staged(staged) {
+    let result = if merge {
+        config.merge_staged(staged)
+    } else {
+        config.apply_staged(staged)
+    };
+    if let Err(error) = result {
         eprintln!("Error applying staged configuration: {}", error);
         std::process::exit(1);
     }
@@ -322,6 +331,84 @@ fn apply_config(args: &[String]) {
         "Configuration applied ({} profiles).",
         config.profiles.len()
     );
+}
+
+/// Executes one of the fixed GUI helper subcommands and writes its exit code,
+/// stdout, and stderr into a caller-specified fresh file (used by elevated UAC
+/// helpers on Windows where stdio pipes cannot cross the elevation boundary).
+fn run_helper_captured(args: &[String]) {
+    if args.len() < 4 {
+        eprintln!("Usage: wifi-auto-login --helper-out <result-file> <subcommand> [args...]");
+        std::process::exit(1);
+    }
+
+    let result_path = Path::new(&args[2]);
+    let subcommand = args[3].as_str();
+    let allowed = matches!(
+        subcommand,
+        "--dump-config"
+            | "--apply-config"
+            | "--merge-config"
+            | "--daemon-start"
+            | "--daemon-stop"
+            | "--dump-log"
+            | "--test"
+    );
+    if !allowed {
+        eprintln!("Disallowed helper subcommand: {}", sanitize_display(subcommand));
+        std::process::exit(1);
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(result_path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("Cannot create helper result file {:?}: {}", result_path, error);
+            std::process::exit(1);
+        }
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("Cannot locate current executable: {}", error);
+            std::process::exit(1);
+        }
+    };
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args[3..]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = writeln!(file, "exit:1");
+            let _ = writeln!(file, "stdout:");
+            let _ = writeln!(
+                file,
+                "stderr:{}",
+                base64_encode(format!("cannot run helper: {}", error).as_bytes())
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let code = output.status.code().unwrap_or(1);
+    let _ = writeln!(file, "exit:{}", code);
+    let _ = writeln!(file, "stdout:{}", base64_encode(&output.stdout));
+    let _ = writeln!(file, "stderr:{}", base64_encode(&output.stderr));
+    let _ = file.sync_all();
+    std::process::exit(code);
 }
 
 /// Prints the redacted configuration for the unprivileged GUI. Passwords are

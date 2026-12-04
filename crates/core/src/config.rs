@@ -101,6 +101,10 @@ struct LegacyProfile {
     invalid: bool,
 }
 
+/// Validated pieces of a staged configuration: interval, profiles keyed by
+/// lowercased SSID, and non-fatal load warnings.
+type NormalizedStaged = (u64, BTreeMap<String, WifiProfile>, Vec<String>);
+
 impl AppConfig {
     pub fn load() -> Result<Self, String> {
         Self::load_from(&platform::get_config_path())
@@ -542,11 +546,7 @@ impl AppConfig {
         );
     }
 
-    /// Applies a full staged configuration. Profiles missing from `staged` are
-    /// removed. An empty password keeps the existing secret for that SSID; a new
-    /// SSID must carry a password. The stage itself is plaintext and is never
-    /// written by this method.
-    pub fn apply_staged(&mut self, staged: AppConfig) -> Result<(), String> {
+    fn normalize_staged(&self, staged: AppConfig) -> Result<NormalizedStaged, String> {
         staged.validate()?;
 
         let AppConfig {
@@ -578,8 +578,29 @@ impl AppConfig {
             }
         }
 
+        Ok((interval_sec, normalized, warnings))
+    }
+
+    /// Applies a full staged configuration. Profiles missing from `staged` are
+    /// removed. An empty password keeps the existing secret for that SSID; a new
+    /// SSID must carry a password. The stage itself is plaintext and is never
+    /// written by this method.
+    pub fn apply_staged(&mut self, staged: AppConfig) -> Result<(), String> {
+        let (interval_sec, normalized, warnings) = self.normalize_staged(staged)?;
         self.interval_sec = interval_sec;
         self.profiles = normalized;
+        self.warnings.extend(warnings);
+        self.validate()
+    }
+
+    /// Upserts staged profiles into the existing configuration without removing
+    /// unrelated profiles (used for first-time GUI saves before metadata exists).
+    pub fn merge_staged(&mut self, staged: AppConfig) -> Result<(), String> {
+        let (interval_sec, normalized, warnings) = self.normalize_staged(staged)?;
+        self.interval_sec = interval_sec;
+        for (key, profile) in normalized {
+            self.profiles.insert(key, profile);
+        }
         self.warnings.extend(warnings);
         self.validate()
     }
@@ -1072,6 +1093,31 @@ mod tests {
         assert_eq!(config.interval_sec, 30);
         assert_eq!(config.profiles.len(), 1);
         assert_eq!(config.profiles["home"].password, "old");
+    }
+
+    #[test]
+    fn merge_staged_upserts_without_removing_other_profiles() {
+        let mut config = AppConfig::default();
+        config.profiles.insert(
+            "home".to_string(),
+            test_profile("Home", "alice", "old", "http://10.0.0.1"),
+        );
+
+        let mut staged = AppConfig {
+            interval_sec: 45,
+            ..Default::default()
+        };
+        staged.profiles.insert(
+            "cafe".to_string(),
+            test_profile("Cafe", "bob", "pw", "http://10.0.0.2"),
+        );
+
+        config.merge_staged(staged).unwrap();
+
+        assert_eq!(config.interval_sec, 45);
+        assert_eq!(config.profiles.len(), 2);
+        assert_eq!(config.profiles["home"].password, "old");
+        assert_eq!(config.profiles["cafe"].password, "pw");
     }
 
     #[test]

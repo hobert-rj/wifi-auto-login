@@ -13,17 +13,10 @@ pub use network::{
     auto_connect_network, create_bound_stream, get_current_ssid, get_default_gateway_url,
     get_wifi_local_ip, scan_saved_ssids, scan_visible_ssids,
 };
-pub use service::{is_daemon_running, start_daemon_service, stop_daemon_service};
-
-/// Windows currently installs only the machine-wide SYSTEM task, so the
-/// "system" scope is the only daemon scope available.
-pub fn is_system_daemon_running() -> bool {
-    is_daemon_running()
-}
-
-pub fn is_user_daemon_running() -> bool {
-    false
-}
+pub use service::{
+    is_daemon_running, is_system_daemon_running, is_user_daemon_running, start_daemon_service,
+    stop_daemon_service,
+};
 
 pub fn is_elevated() -> bool {
     service::is_admin()
@@ -37,12 +30,29 @@ pub fn is_active_console_session() -> bool {
     win32::is_active_console_session()
 }
 
-pub fn claim_user_ssid(_ssid: &str) {}
+pub fn claim_user_ssid(ssid: &str) {
+    if !is_elevated() {
+        let dir = user_data_dir();
+        if fs::create_dir_all(&dir).is_ok() {
+            crate::util::write_ssid_claim(&dir.join("active.claim"), ssid);
+        }
+    }
+}
 
-pub fn clear_user_ssid_claim() {}
+pub fn clear_user_ssid_claim() {
+    if !is_elevated() {
+        let _ = fs::remove_file(user_data_dir().join("active.claim"));
+    }
+}
 
-pub fn active_user_claimed_ssid(_max_age_secs: u64) -> Option<String> {
-    None
+pub fn active_user_claimed_ssid(max_age_secs: u64) -> Option<String> {
+    let profile_dir = win32::active_console_user_profile_dir()?;
+    let claim = profile_dir
+        .join("AppData")
+        .join("Local")
+        .join("HotspotLogin")
+        .join("active.claim");
+    crate::util::read_ssid_claim(&claim, max_age_secs)
 }
 
 use std::fs;
@@ -63,21 +73,41 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 static CONSOLE_INPUT_MODE: AtomicU32 = AtomicU32::new(0);
 static CONSOLE_ECHO_DISABLED: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn user_data_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        return PathBuf::from(local).join("HotspotLogin");
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home)
+            .join("AppData")
+            .join("Local")
+            .join("HotspotLogin");
+    }
+    PathBuf::from(r"C:\ProgramData\HotspotLogin")
+}
+
 pub fn get_config_path() -> PathBuf {
-    PathBuf::from(r"C:\ProgramData\HotspotLogin\config.ini")
+    if is_elevated() {
+        PathBuf::from(r"C:\ProgramData\HotspotLogin\config.ini")
+    } else {
+        user_data_dir().join("config.ini")
+    }
 }
 
 pub fn get_log_path() -> PathBuf {
-    get_system_log_path()
+    if is_elevated() {
+        get_system_log_path()
+    } else {
+        user_data_dir().join("hotspot.log")
+    }
 }
 
-/// Windows has a single machine-wide log today, so this is the same path.
 pub fn get_system_log_path() -> PathBuf {
-    PathBuf::from(r"C:\ProgramData\HotspotLogin\hotspot.log")
+    PathBuf::from(r"C:\ProgramData\HotspotLoginLogs\hotspot.log")
 }
 
 pub fn get_system_metadata_path() -> Option<PathBuf> {
-    None
+    Some(PathBuf::from(r"C:\ProgramData\HotspotLoginMeta\profiles.tsv"))
 }
 
 pub fn now_string() -> String {
@@ -159,10 +189,16 @@ fn read_stdin_line() -> Result<String, String> {
         .to_string())
 }
 
-/// Creates a private directory: SYSTEM and Administrators only.
+/// Creates a private directory. Elevated system directories are restricted to
+/// SYSTEM and Administrators; per-user `%LOCALAPPDATA%` directories keep the
+/// user's private inherited ACL.
 pub fn prepare_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir)
         .map_err(|error| format!("cannot create {}: {}", dir.display(), error))?;
+
+    if !is_elevated() {
+        return Ok(());
+    }
 
     let path = dir.to_string_lossy().to_string();
     let output = system_cmd("icacls")
@@ -215,19 +251,22 @@ pub fn prepare_readable_log_dir(dir: &Path) -> Result<(), String> {
 }
 
 pub fn prepare_admin_metadata_dir(dir: &Path) -> Result<(), String> {
-    prepare_private_dir(dir)
+    prepare_readable_log_dir(dir)
 }
 
 pub fn restrict_admin_metadata_permissions(path: &Path) -> Result<(), String> {
-    restrict_file_permissions(path)
+    restrict_readable_log_permissions(path)
 }
 
 pub fn write_pid_file() {
     // The Task Scheduler owns the daemon process; no PID file is needed.
 }
 
-/// Restricts an existing file to SYSTEM and Administrators.
+/// Restricts an existing system file to SYSTEM and Administrators.
 pub fn restrict_file_permissions(path: &Path) -> Result<(), String> {
+    if !is_elevated() {
+        return Ok(());
+    }
     let path_string = path.to_string_lossy().to_string();
     let output = system_cmd("icacls")
         .args([
@@ -277,6 +316,10 @@ pub fn restrict_readable_log_permissions(path: &Path) -> Result<(), String> {
 
 pub fn platform_name() -> &'static str {
     "Windows"
+}
+
+pub fn is_ssid_redacted() -> bool {
+    false
 }
 
 /// Enables ANSI/VT processing on the console when the terminal supports it.

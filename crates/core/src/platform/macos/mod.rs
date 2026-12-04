@@ -15,7 +15,7 @@ mod service;
 use super::unix;
 pub use network::{
     auto_connect_network, get_current_ssid, get_default_gateway_url, get_wifi_local_ip,
-    scan_saved_ssids, scan_visible_ssids,
+    is_ssid_redacted, scan_saved_ssids, scan_visible_ssids,
 };
 pub use service::{
     active_user_claimed_ssid, claim_user_ssid, clear_user_ssid_claim, is_active_console_session,

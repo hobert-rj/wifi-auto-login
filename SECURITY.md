@@ -8,8 +8,9 @@ controls target realistic local and network threats without breaking plain-HTTP
 captive portals (such as MikroTik routers):
 
 1. **Credential encryption fails closed**
-   - **Windows**: DPAPI (`CryptProtectData` with `CRYPTPROTECT_LOCAL_MACHINE` and
-     application entropy). Encryption or decryption failure aborts the save/load;
+   - **Windows**: DPAPI (`CryptProtectData` with application entropy—user-scoped
+     for Personal profiles, `CRYPTPROTECT_LOCAL_MACHINE` for System-wide
+     profiles). Encryption or decryption failure aborts the save/load;
      credentials are never silently written in plaintext.
    - **Linux & macOS**: Authenticated encryption (`ChaCha20-Poly1305`) using a
      random 32-byte key stored in `secret.key` (`0600`) inside the `0700`
@@ -43,14 +44,15 @@ captive portals (such as MikroTik routers):
    - System tools (`nmcli`, `ip`, `systemctl`, `stty`, `netsh`, `schtasks`,
      `icacls`, `ipconfig`, `networksetup`, `launchctl`, `pkexec`) are resolved
      from fixed administrator-owned paths only — never via `PATH`.
-   - The Slint GUI runs unprivileged. On Linux, system-scope changes invoke fixed
-     subcommands (`--dump-config`, `--apply-config`, `--daemon-start`,
-     `--daemon-stop`, `--test`) through `/usr/bin/pkexec` (and System-wide
-     controls are restricted to users with sudo/admin access) using an
-     exclusive `0700` staging directory under `XDG_RUNTIME_DIR` that is
-     deleted in every code path. System logs (`/var/log/hotspot-login/hotspot.log`)
-     use `0644` permissions (owner-writable by root, read-only for local users)
-     since logs never contain passwords.
+   - The Slint GUI runs unprivileged. System-scope changes invoke fixed
+     subcommands (`--dump-config`, `--apply-config`, `--merge-config`,
+     `--daemon-start`, `--daemon-stop`, `--dump-log`, `--test`) through
+     `/usr/bin/pkexec` on Linux, `/usr/bin/osascript` (`with administrator
+     privileges`) on macOS, and `ShellExecuteExW` (`"runas"` + `--helper-out`
+     into a `create_new` result file) on Windows. System-wide controls are
+     restricted to users with sudo/admin access, and exclusive private staging
+     directories are deleted in every code path. System logs use read-only
+     permissions for local users since logs never contain passwords.
    - Per-user daemons verify they own the active console session before acting,
      and active user claims take precedence over system-wide profiles for the
      same SSID without exposing user secrets.

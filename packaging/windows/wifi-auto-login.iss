@@ -2,7 +2,9 @@
 ; For Windows 7/8/8.1, distribute the legacy TUI-only CLI binary instead.
 
 #define MyAppName "Wi-Fi Auto-Login"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppExeName "wifi-auto-login-gui.exe"
 #define MyCliExeName "wifi-auto-login.exe"
 

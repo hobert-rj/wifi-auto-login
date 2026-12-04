@@ -74,6 +74,10 @@ pub fn platform_name() -> &'static str {
     "Linux"
 }
 
+pub fn is_ssid_redacted() -> bool {
+    false
+}
+
 pub(crate) fn is_root() -> bool {
     unix::is_root()
 }

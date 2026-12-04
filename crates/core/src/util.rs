@@ -1,4 +1,8 @@
-//! Small dependency-free encoding helpers shared by every layer.
+//! Small dependency-free encoding and file helpers shared by every layer.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 
 /// Encodes bytes as standard Base64 (with padding).
 pub fn base64_encode(data: &[u8]) -> String {
@@ -107,6 +111,63 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Writes a non-secret active-SSID claim file atomically so a system daemon
+/// yields that SSID to the active desktop user's personal profile.
+pub fn write_ssid_claim(path: &Path, ssid: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent.is_dir() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let temp = parent.join(format!(".wifi-claim.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    if let Ok(mut file) = options.open(&temp) {
+        let payload = format!("{}\n{}\n", now, ssid);
+        if file.write_all(payload.as_bytes()).is_ok() {
+            let _ = fs::rename(&temp, path);
+            return;
+        }
+    }
+    let _ = fs::remove_file(&temp);
+}
+
+/// Reads a fresh non-secret active-SSID claim file, rejecting symlinks and
+/// oversized or stale entries.
+pub fn read_ssid_claim(path: &Path, max_age_secs: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let ts: u64 = lines.next()?.trim().parse().ok()?;
+    let ssid = lines.next()?.trim();
+    if ssid.is_empty() || ssid.chars().any(char::is_control) {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if now.saturating_sub(ts) <= max_age_secs {
+        Some(ssid.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
