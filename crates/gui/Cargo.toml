@@ -34,6 +34,7 @@ fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 
 [build-dependencies]
 slint-build = "1.19.1"
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = "z"
