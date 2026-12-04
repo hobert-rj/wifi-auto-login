@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, Palette, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, Palette, ScrollView, SpinBox, Spinner, TextEdit } from "std-widgets.slint";
 
 export struct NetworkRow {
     header: string,
@@ -22,9 +22,13 @@ export component AppWindow inherits Window {
     }
 
     scroll-log-bottom => {
-        // A very large offset is clamped by the ScrollView to its maximum, which
-        // also works when the new text has not been laid out yet.
+        // A very large offset is clamped by the TextEdit's internal ScrollView to
+        // its maximum, which also works when the new text has not been laid out yet.
         root.log-scroll-y = 999999px;
+    }
+
+    changed log-scroll-y => {
+        root.log-follow = root.log-scroll-y >= log-edit.content-height - log-edit.visible-height - 4px;
     }
 
     in-out property <[NetworkRow]> networks: [];
@@ -56,6 +60,7 @@ export component AppWindow inherits Window {
     in-out property <string> log-text: "";
     in-out property <bool> log-follow: true;
     in-out property <length> log-scroll-y: 0px;
+    out property <bool> log-selected: log-edit.has-selection;
 
     // Portal actions only make sense on the network the machine is actually
     // connected to. The Rust side enforces this too; this drives the UI state.
@@ -332,31 +337,34 @@ export component AppWindow inherits Window {
                         padding: 16px;
                         spacing: 8px;
 
-                        Text {
-                            text: "Activity log";
-                            font-size: 13px;
-                            font-weight: 600;
-                            color: #1d1d1f;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Activity log";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: #1d1d1f;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Button {
+                                text: "Copy";
+                                clicked => {
+                                    log-edit.select-all();
+                                    log-edit.copy();
+                                    log-edit.clear-selection();
+                                }
+                            }
                         }
 
-                        log-scroll := ScrollView {
+                        log-edit := TextEdit {
                             vertical-stretch: 1;
-                            vertical-scrollbar-policy: as-needed;
+                            text: root.log-text;
+                            placeholder-text: "No activity yet.";
+                            read-only: true;
+                            wrap: word-wrap;
+                            font-size: 11px;
                             content-y <=> root.log-scroll-y;
-
-                            scrolled => {
-                                root.log-follow = log-scroll.content-y >= log-scroll.content-height - log-scroll.visible-height - 4px;
-                            }
-
-                            TextInput {
-                                width: max(100px, log-scroll.visible-width - 14px);
-                                text: root.log-text == "" ? "No activity yet." : root.log-text + "\n";
-                                read-only: true;
-                                single-line: false;
-                                font-size: 11px;
-                                color: #3a3a3c;
-                                wrap: word-wrap;
-                            }
                         }
                     }
                 }
@@ -746,7 +754,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        TextInput {
+                        alert-edit := TextInput {
                             text: root.alert-text;
                             read-only: true;
                             single-line: false;
@@ -755,6 +763,18 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Copy";
+                                clicked => {
+                                    alert-edit.select-all();
+                                    alert-edit.copy();
+                                    alert-edit.clear-selection();
+                                }
+                            }
                         }
 
                         VerticalLayout {

@@ -229,6 +229,10 @@ fn apply_log_text(ui: &AppWindow, text: &str) {
     if ui.get_log_text().as_str() == rendered {
         return;
     }
+    // Don't replace the text while the user is selecting/copying it.
+    if ui.get_log_selected() {
+        return;
+    }
     let follow = ui.get_log_follow();
     ui.set_log_text(rendered.into());
     if follow {
