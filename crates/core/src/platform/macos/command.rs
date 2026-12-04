@@ -9,6 +9,7 @@ pub fn tool_path(tool: &str) -> Option<&'static str> {
         "system_profiler" => &["/usr/sbin/system_profiler"],
         "route" => &["/sbin/route"],
         "ifconfig" => &["/sbin/ifconfig"],
+        "ps" => &["/bin/ps"],
         "launchctl" => &["/bin/launchctl"],
         "stty" => &["/bin/stty", "/usr/bin/stty"],
         _ => return None,

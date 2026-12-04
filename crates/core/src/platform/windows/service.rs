@@ -1,8 +1,11 @@
 //! Windows Task Scheduler (`SYSTEM`) and HKCU Run (`ONLOGON`) lifecycle for
 //! system-wide and per-user background daemons.
 
-use super::win32::{kill_other_daemon_instances, GetCurrentProcessId, IsUserAnAdmin};
-use super::{prepare_private_dir, system_cmd, user_data_dir};
+use super::win32::{is_process_elevated, kill_other_daemon_instances, GetCurrentProcessId};
+use super::{
+    prepare_private_dir, remove_heartbeat, system_cmd, system_heartbeat_is_fresh,
+    system_heartbeat_path, user_data_dir, user_heartbeat_is_fresh, user_heartbeat_path,
+};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,11 +39,17 @@ fn user_allowed_paths() -> Vec<PathBuf> {
 }
 
 pub(super) fn is_admin() -> bool {
-    // SAFETY: IsUserAnAdmin has no arguments.
-    unsafe { IsUserAnAdmin() != 0 }
+    is_process_elevated()
 }
 
 pub fn is_system_daemon_running() -> bool {
+    // A non-elevated GUI cannot reliably open a SYSTEM process to read its
+    // image path. The heartbeat file is the primary signal; process
+    // enumeration remains a fallback for the first few milliseconds after
+    // startup and for elevated callers.
+    if system_heartbeat_is_fresh() {
+        return true;
+    }
     let current_pid = unsafe { GetCurrentProcessId() };
     super::win32::is_daemon_running(current_pid, &system_allowed_paths())
 }
@@ -48,6 +57,9 @@ pub fn is_system_daemon_running() -> bool {
 pub fn is_user_daemon_running() -> bool {
     if is_admin() {
         return false;
+    }
+    if user_heartbeat_is_fresh() {
+        return true;
     }
     let current_pid = unsafe { GetCurrentProcessId() };
     super::win32::is_daemon_running(current_pid, &user_allowed_paths())
@@ -86,7 +98,12 @@ fn start_system_daemon_service() -> Result<String, String> {
     let _ = system_cmd("schtasks")
         .args(["/Delete", "/TN", SYSTEM_TASK_NAME, "/F"])
         .output();
-    std::thread::sleep(Duration::from_millis(300));
+    // Give the previous daemon time to exit and Task Scheduler time to release
+    // the task before recreating it.
+    std::thread::sleep(Duration::from_secs(1));
+    // A heartbeat left by the old daemon would make the post-start check below
+    // succeed before the new task has actually launched.
+    remove_heartbeat(&system_heartbeat_path());
 
     let exe_path = std::env::current_exe().map_err(|error| error.to_string())?;
     let installed_path = Path::new(INSTALLED_EXE);
@@ -112,7 +129,7 @@ fn start_system_daemon_service() -> Result<String, String> {
         ));
     }
 
-    if !wait_for(Duration::from_secs(6), is_system_daemon_running) {
+    if !wait_for(Duration::from_secs(30), is_system_daemon_running) {
         log_task_diagnostics();
         return Err("The boot task was created but the daemon did not start.\n\
              Task Scheduler details were written to the activity log."
@@ -277,14 +294,15 @@ fn log_task_diagnostics() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     crate::logging::log_message(
-        &format!(
-            "Task Scheduler state for '{}':\n{}\n{}",
-            SYSTEM_TASK_NAME,
-            stdout.trim(),
-            stderr.trim()
-        ),
+        &format!("Task Scheduler state for '{}':", SYSTEM_TASK_NAME),
         "ERROR",
     );
+    for line in stdout.lines().chain(stderr.lines()) {
+        let line = line.trim();
+        if !line.is_empty() {
+            crate::logging::log_message(&format!("  {}", line), "ERROR");
+        }
+    }
 }
 
 fn start_user_daemon_service() -> Result<String, String> {
@@ -292,6 +310,9 @@ fn start_user_daemon_service() -> Result<String, String> {
     let allowed = user_allowed_paths();
     kill_other_daemon_instances(current_pid, &allowed);
     std::thread::sleep(Duration::from_millis(300));
+    // Do not let a stale heartbeat from the previous daemon short-circuit the
+    // post-start liveness check.
+    remove_heartbeat(&user_heartbeat_path());
 
     let exe_path = std::env::current_exe().map_err(|error| error.to_string())?;
     let installed_path = user_installed_exe();
@@ -334,7 +355,7 @@ fn start_user_daemon_service() -> Result<String, String> {
         .spawn()
         .map_err(|error| format!("failed to start user daemon: {}", error))?;
 
-    if !wait_for(Duration::from_secs(3), is_user_daemon_running) {
+    if !wait_for(Duration::from_secs(10), is_user_daemon_running) {
         return Err(
             "User autostart was registered, but the background daemon exited. Check the activity log."
                 .to_string(),
@@ -356,6 +377,7 @@ fn stop_system_daemon_service() -> Result<String, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     kill_other_daemon_instances(current_pid, &system_allowed_paths());
     delete_scheduled_task(SYSTEM_TASK_NAME)?;
+    remove_heartbeat(&system_heartbeat_path());
     Ok("System service stopped and boot task deleted.".to_string())
 }
 
@@ -365,6 +387,7 @@ fn stop_user_daemon_service() -> Result<String, String> {
     let _ = system_cmd("reg")
         .args(["delete", USER_RUN_KEY, "/v", USER_RUN_VALUE, "/f"])
         .output();
+    remove_heartbeat(&user_heartbeat_path());
     Ok("User service stopped and logon autostart removed.".to_string())
 }
 

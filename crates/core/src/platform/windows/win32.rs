@@ -62,6 +62,7 @@ pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_TYPE_CLASS: u32 = 18;
 pub const TOKEN_ELEVATION_TYPE_FULL: u32 = 2;
 pub const TOKEN_ELEVATION_TYPE_LIMITED: u32 = 3;
+pub const TOKEN_ELEVATION_CLASS: u32 = 20;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -109,11 +110,6 @@ extern "system" {
         TokenInformationLength: u32,
         ReturnLength: *mut u32,
     ) -> BOOL;
-}
-
-#[link(name = "shell32")]
-extern "system" {
-    pub fn IsUserAnAdmin() -> BOOL;
 }
 
 #[link(name = "wtsapi32")]
@@ -261,6 +257,31 @@ fn path_matches(image: &std::path::Path, allowed_paths: &[std::path::PathBuf]) -
     allowed_paths
         .iter()
         .any(|allowed| image.eq_ignore_ascii_case(&allowed.to_string_lossy()))
+}
+
+/// Returns true only when the current process token is actually elevated.
+///
+/// `IsUserAnAdmin` must not be used for this: it reports membership in the
+/// Administrators group, so a UAC-filtered admin token can look "admin" while
+/// the process still has no administrative rights.
+pub fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token == 0 {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevated as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
 }
 
 pub fn can_elevate_uac() -> bool {

@@ -207,14 +207,24 @@ fn refresh_logs_into_ui(ui: &AppWindow) {
         String::new()
     };
 
-    let combined = match (user_log.trim().is_empty(), sys_log.trim().is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => user_log,
-        (true, false) => sys_log,
-        (false, false) => format!("--- Personal ---\n{}\n\n--- System ---\n{}", user_log, sys_log),
-    };
+    apply_log_text(ui, &combine_log_sections(&user_log, &sys_log));
+}
 
-    apply_log_text(ui, &combined);
+/// Renders the personal and system logs without repeating an identical block.
+/// Both daemons can legitimately report the same events, and duplicating the
+/// text makes the activity log look broken.
+fn combine_log_sections(user_log: &str, system_log: &str) -> String {
+    let user = user_log.trim();
+    let system = system_log.trim();
+    match (user.is_empty(), system.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => user_log.to_string(),
+        (true, false) => system_log.to_string(),
+        (false, false) if user == system => {
+            format!("--- Personal & System (same entries) ---\n{}", user_log)
+        }
+        (false, false) => format!("--- Personal ---\n{}\n\n--- System ---\n{}", user_log, system_log),
+    }
 }
 
 fn apply_log_text(ui: &AppWindow, text: &str) {
@@ -1849,7 +1859,10 @@ fn private_stage_dir() -> Result<PathBuf, String> {
             nonce
         ));
 
+        #[cfg(unix)]
         let mut builder = fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -2130,5 +2143,24 @@ mod tests {
         let mut bad_pass = sample_edit("Office", "bad\npass");
         bad_pass.username = "alice".to_string();
         assert!(validate_and_build_config(&config, None, &bad_pass, None, false).is_err());
+    }
+
+    #[test]
+    fn combined_logs_do_not_repeat_identical_sections() {
+        assert_eq!(combine_log_sections("", ""), "");
+        assert_eq!(combine_log_sections("only personal\n", ""), "only personal\n");
+        assert_eq!(combine_log_sections("", "only system\n"), "only system\n");
+
+        let both = combine_log_sections("personal line\n", "system line\n");
+        assert!(both.contains("--- Personal ---"));
+        assert!(both.contains("--- System ---"));
+        assert!(both.contains("personal line"));
+        assert!(both.contains("system line"));
+
+        let identical = combine_log_sections("same line\n", "same line\n");
+        assert_eq!(
+            identical,
+            "--- Personal & System (same entries) ---\nsame line\n"
+        );
     }
 }
