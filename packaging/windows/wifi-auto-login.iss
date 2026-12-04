@@ -3,7 +3,7 @@
 
 #define MyAppName "Wi-Fi Auto-Login"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #define MyAppExeName "wifi-auto-login-gui.exe"
 #define MyCliExeName "wifi-auto-login.exe"
