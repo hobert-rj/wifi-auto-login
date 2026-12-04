@@ -133,9 +133,32 @@ pub fn scan_saved_ssids() -> Vec<String> {
     ssids
 }
 
+fn wifi_interface_name() -> String {
+    if let Ok(output) = system_cmd("netsh")
+        .args(["wlan", "show", "interfaces"])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some((key, value)) = trimmed.split_once(':') {
+                    let key = key.trim();
+                    let value = value.trim();
+                    if key.eq_ignore_ascii_case("Name") && !value.is_empty() {
+                        return value.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "Wi-Fi".to_string()
+}
+
 pub fn get_wifi_local_ip() -> Option<Ipv4Addr> {
+    let iface = wifi_interface_name();
     let output = system_cmd("netsh")
-        .args(["interface", "ipv4", "show", "addresses", "Wi-Fi"])
+        .args(["interface", "ipv4", "show", "addresses", &iface])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -158,8 +181,9 @@ pub fn get_wifi_local_ip() -> Option<Ipv4Addr> {
 }
 
 pub fn get_default_gateway_url() -> String {
+    let iface = wifi_interface_name();
     if let Ok(output) = system_cmd("netsh")
-        .args(["interface", "ipv4", "show", "config", "Wi-Fi"])
+        .args(["interface", "ipv4", "show", "config", &iface])
         .output()
     {
         let text = String::from_utf8_lossy(&output.stdout);

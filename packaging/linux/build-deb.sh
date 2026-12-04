@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds split Debian packages:
-#   - wifi-auto-login_<ver>_<arch>.deb      (CLI + daemon + TUI; no GUI deps)
-#   - wifi-auto-login-gui_<ver>_<arch>.deb  (Slint GUI + desktop entry)
+# Builds Debian packages:
+#   - wifi-auto-login_<ver>_<arch>.deb      (CLI + daemon + TUI; no GUI)
+#   - wifi-auto-login-gui_<ver>_<arch>.deb  (self-contained Slint GUI + CLI/daemon/TUI + desktop entry)
 #
 # Usage:
 #   ./packaging/linux/build-deb.sh          # package existing release binaries
@@ -40,6 +40,7 @@ mkdir -p "$OUT_DIR"
 # ---- CLI / daemon / TUI package ----
 CLI_PKG="$STAGE/cli"
 mkdir -p "$CLI_PKG/DEBIAN" "$CLI_PKG/usr/bin"
+chmod 0755 "$CLI_PKG" "$CLI_PKG/DEBIAN" "$CLI_PKG/usr" "$CLI_PKG/usr/bin"
 cp "$CLI_BIN" "$CLI_PKG/usr/bin/wifi-auto-login"
 chmod 0755 "$CLI_PKG/usr/bin/wifi-auto-login"
 if command -v strip >/dev/null 2>&1; then
@@ -54,6 +55,8 @@ Priority: optional
 Architecture: $ARCH
 Depends: libc6, iproute2
 Recommends: network-manager, systemd
+Conflicts: wifi-auto-login-gui
+Replaces: wifi-auto-login-gui
 Maintainer: Wi-Fi Auto-Login Maintainers
 Description: Captive-portal Wi-Fi auto-login CLI, TUI, and daemon
  Keeps MikroTik-style Wi-Fi captive portals authenticated using sockets
@@ -63,13 +66,16 @@ EOF
 
 dpkg-deb --build --root-owner-group "$CLI_PKG" "$OUT_DIR/wifi-auto-login_${VERSION}_${ARCH}.deb"
 
-# ---- Slint GUI package ----
+# ---- Self-contained Slint GUI + CLI/daemon package ----
 GUI_PKG="$STAGE/gui"
 mkdir -p "$GUI_PKG/DEBIAN" "$GUI_PKG/usr/bin" "$GUI_PKG/usr/share/applications"
+chmod 0755 "$GUI_PKG" "$GUI_PKG/DEBIAN" "$GUI_PKG/usr" "$GUI_PKG/usr/bin" "$GUI_PKG/usr/share" "$GUI_PKG/usr/share/applications"
+cp "$CLI_BIN" "$GUI_PKG/usr/bin/wifi-auto-login"
+chmod 0755 "$GUI_PKG/usr/bin/wifi-auto-login"
 cp "$GUI_BIN" "$GUI_PKG/usr/bin/wifi-auto-login-gui"
 chmod 0755 "$GUI_PKG/usr/bin/wifi-auto-login-gui"
 if command -v strip >/dev/null 2>&1; then
-    strip "$GUI_PKG/usr/bin/wifi-auto-login-gui" || true
+    strip "$GUI_PKG/usr/bin/wifi-auto-login" "$GUI_PKG/usr/bin/wifi-auto-login-gui" || true
 fi
 cp packaging/linux/wifi-auto-login.desktop "$GUI_PKG/usr/share/applications/wifi-auto-login.desktop"
 chmod 0644 "$GUI_PKG/usr/share/applications/wifi-auto-login.desktop"
@@ -80,12 +86,16 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: wifi-auto-login (= $VERSION), libc6
-Recommends: polkitd | policykit-1, libfontconfig1
+Depends: libc6, iproute2
+Recommends: network-manager, systemd, polkitd | policykit-1, libfontconfig1
+Provides: wifi-auto-login (= $VERSION)
+Conflicts: wifi-auto-login
+Replaces: wifi-auto-login
 Maintainer: Wi-Fi Auto-Login Maintainers
 Description: Graphical interface for Wi-Fi Auto-Login
  Unprivileged Slint software-rendered GUI for managing Wi-Fi captive-portal
- profiles and user/system background daemons.
+ profiles and user/system background daemons, bundled with the wifi-auto-login
+ CLI, TUI, and daemon binary.
 EOF
 
 dpkg-deb --build --root-owner-group "$GUI_PKG" "$OUT_DIR/wifi-auto-login-gui_${VERSION}_${ARCH}.deb"

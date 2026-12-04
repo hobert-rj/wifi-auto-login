@@ -64,6 +64,7 @@ struct GuiState {
     hidden_mode: bool,
     scanned: Vec<String>,
     current_ssid: Option<String>,
+    ssid_redacted: bool,
     load_error: Option<String>,
 }
 
@@ -104,6 +105,7 @@ impl GuiState {
             hidden_mode: false,
             scanned: Vec::new(),
             current_ssid: None,
+            ssid_redacted: false,
             load_error,
         }
     }
@@ -277,7 +279,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let (edit, user_cfg, system_cfg, can_system, current_ssid) = {
+        let (edit, user_cfg, system_cfg, can_system, current_ssid, ssid_redacted) = {
             let state = state_save.lock().unwrap();
             (
                 Edit {
@@ -299,6 +301,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 state.system_config.clone(),
                 state.can_system_scope,
                 state.current_ssid.clone(),
+                state.ssid_redacted,
             )
         };
 
@@ -324,11 +327,12 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
             Scope::System => system_cfg.clone().unwrap_or_default(),
         };
 
-        if let Err(error) = validate_and_build_config(
+        if let Err(error) = validate_and_build_config_with(
             &target_base_preview,
             source_for_password.as_ref(),
             &edit,
             current_ssid.as_deref(),
+            ssid_redacted,
             edit.target_scope == Scope::System && system_cfg.is_none(),
         ) {
             show_alert(&ui, AlertKind::Error, &error);
@@ -347,6 +351,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 system_cfg,
                 source_for_password,
                 current_ssid.as_deref(),
+                ssid_redacted,
             );
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = weak.upgrade() else {
@@ -446,14 +451,19 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let (scope, base, current_ssid) = {
+        let (scope, base, current_ssid, ssid_redacted) = {
             let state = state_test.lock().unwrap();
             let base = state
                 .selected_key
                 .as_ref()
                 .and_then(|key| state.config_for(state.selected_scope)?.profiles.get(key))
                 .cloned();
-            (state.selected_scope, base, state.current_ssid.clone())
+            (
+                state.selected_scope,
+                base,
+                state.current_ssid.clone(),
+                state.ssid_redacted,
+            )
         };
 
         let ssid = sanitize_user_input(&ui.get_edit_ssid(), true);
@@ -461,7 +471,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
             show_alert(&ui, AlertKind::Error, "Select a network first.");
             return;
         }
-        if !is_connected_to(current_ssid.as_deref(), &ssid) {
+        if !can_use_active_wifi(current_ssid.as_deref(), &ssid, ssid_redacted) {
             show_alert(
                 &ui,
                 AlertKind::Error,
@@ -550,12 +560,13 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
         std::thread::spawn(move || {
             let result = (|| -> Result<(AppConfig, Option<AppConfig>), String> {
                 user_cfg.save()?;
-                let next_sys = if let Some(mut sys) = system_cfg {
-                    sys.interval_sec = interval;
-                    save_system_config(&sys)?;
-                    Some(sys)
-                } else {
-                    None
+                let next_sys = match system_cfg {
+                    Some(mut sys) if !sys.profiles.is_empty() => {
+                        sys.interval_sec = interval;
+                        save_system_config(&sys)?;
+                        Some(sys)
+                    }
+                    other => other,
                 };
                 Ok((user_cfg, next_sys))
             })();
@@ -612,16 +623,6 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
             user_running
         };
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if !stopping && !need_system {
-            show_alert(
-                &ui,
-                AlertKind::Error,
-                "Per-user background service is not available on Windows yet; save a system-wide profile instead.",
-            );
-            return;
-        }
-
         set_busy(&ui, true);
         show_alert(
             &ui,
@@ -665,10 +666,11 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let (current_ssid, ssid) = {
+        let (current_ssid, ssid_redacted, ssid) = {
             let state = state_detect.lock().unwrap();
             (
                 state.current_ssid.clone(),
+                state.ssid_redacted,
                 sanitize_user_input(&ui.get_edit_ssid(), true),
             )
         };
@@ -676,7 +678,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
             show_alert(&ui, AlertKind::Error, "Select a network first.");
             return;
         }
-        if !is_connected_to(current_ssid.as_deref(), &ssid) {
+        if !can_use_active_wifi(current_ssid.as_deref(), &ssid, ssid_redacted) {
             show_alert(
                 &ui,
                 AlertKind::Error,
@@ -752,23 +754,22 @@ fn persist_profile_edit(
     system_cfg: Option<AppConfig>,
     source_for_password: Option<AppConfig>,
     current_ssid: Option<&str>,
+    ssid_redacted: bool,
 ) -> Result<(AppConfig, Option<AppConfig>, Scope, String), String> {
-    let mut loaded_sys = if edit.target_scope == Scope::System && system_cfg.is_none() {
-        Some(load_system_config()?)
-    } else {
-        system_cfg
-    };
+    let merging_unloaded_system = edit.target_scope == Scope::System && system_cfg.is_none();
+    let mut loaded_sys = system_cfg;
 
     let target_base = match edit.target_scope {
         Scope::User => user_cfg.clone(),
         Scope::System => loaded_sys.clone().unwrap_or_default(),
     };
 
-    let next_target = validate_and_build_config(
+    let next_target = validate_and_build_config_with(
         &target_base,
         source_for_password.as_ref(),
         &edit,
         current_ssid,
+        ssid_redacted,
         false,
     )?;
 
@@ -779,9 +780,18 @@ fn persist_profile_edit(
             "Saved personal profile.".to_string()
         }
         Scope::System => {
-            let msg = save_system_config(&next_target)?;
-            loaded_sys = Some(next_target);
-            msg
+            if merging_unloaded_system {
+                let msg = run_staged_system_helper(&next_target, "--merge-config")?;
+                loaded_sys = AppConfig::read_system_metadata_dump()
+                    .as_deref()
+                    .and_then(|dump| parse_dump(dump).ok())
+                    .or(Some(next_target));
+                msg
+            } else {
+                let msg = save_system_config(&next_target)?;
+                loaded_sys = Some(next_target);
+                msg
+            }
         }
     };
 
@@ -832,6 +842,7 @@ fn load_into_ui(ui: &AppWindow, state: &mut GuiState) {
 
 fn refresh_platform_state(ui: &AppWindow, state: &mut GuiState) {
     let current = platform::get_current_ssid().filter(|ssid| is_valid_ssid(ssid));
+    state.ssid_redacted = current.is_none() && platform::is_ssid_redacted();
     state.current_ssid = current;
     ui.set_current_ssid(state.current_ssid.clone().unwrap_or_default().into());
     refresh_daemon_badges(ui, state);
@@ -962,6 +973,15 @@ fn build_rows(state: &GuiState) -> Vec<NetworkEntry> {
                 });
             }
         }
+        None if state.ssid_redacted => rows.push(NetworkEntry {
+            header: String::new(),
+            ssid: "Connected (SSID hidden)".to_string(),
+            subtitle: "macOS hid Wi-Fi name · select saved or add hidden".to_string(),
+            scope: Scope::User,
+            key: None,
+            connected: true,
+            selectable: false,
+        }),
         None => rows.push(NetworkEntry {
             header: String::new(),
             ssid: "Not connected".to_string(),
@@ -1227,11 +1247,30 @@ fn profile_from_editor(ui: &AppWindow, base: Option<&WifiProfile>) -> Result<Wif
     })
 }
 
+#[cfg(test)]
 fn validate_and_build_config(
     target_base: &AppConfig,
     source_for_password: Option<&AppConfig>,
     edit: &Edit,
     current_ssid: Option<&str>,
+    skip_duplicate_check: bool,
+) -> Result<AppConfig, String> {
+    validate_and_build_config_with(
+        target_base,
+        source_for_password,
+        edit,
+        current_ssid,
+        false,
+        skip_duplicate_check,
+    )
+}
+
+fn validate_and_build_config_with(
+    target_base: &AppConfig,
+    source_for_password: Option<&AppConfig>,
+    edit: &Edit,
+    current_ssid: Option<&str>,
+    ssid_redacted: bool,
     skip_duplicate_check: bool,
 ) -> Result<AppConfig, String> {
     let ssid = sanitize_user_input(&edit.ssid, true);
@@ -1259,7 +1298,7 @@ fn validate_and_build_config(
 
     let mut portal = sanitize_user_input(&edit.portal, true);
     if portal.is_empty() {
-        if !is_connected_to(current_ssid, &ssid) {
+        if !can_use_active_wifi(current_ssid, &ssid, ssid_redacted) {
             return Err(
                 "Gateway URL is required. Connect to this network to auto-detect it.".to_string(),
             );
@@ -1380,6 +1419,10 @@ fn is_connected_to(current_ssid: Option<&str>, ssid: &str) -> bool {
     current_ssid.map(|current| current == ssid).unwrap_or(false)
 }
 
+fn can_use_active_wifi(current_ssid: Option<&str>, ssid: &str, ssid_redacted: bool) -> bool {
+    is_connected_to(current_ssid, ssid) || (current_ssid.is_none() && ssid_redacted)
+}
+
 fn profile_key_for_ssid(config: &AppConfig, ssid: &str) -> Option<String> {
     config
         .profiles
@@ -1435,8 +1478,14 @@ fn cli_binary() -> Result<PathBuf, String> {
 
 fn run_cli(args: &[&str]) -> Result<String, String> {
     let cli = cli_binary()?;
-    let output = Command::new(&cli)
-        .args(args)
+    let mut cmd = Command::new(&cli);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = cmd
         .output()
         .map_err(|error| format!("cannot run {}: {}", cli.display(), error))?;
 
@@ -1488,7 +1537,264 @@ fn run_helper(args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "helper output is not UTF-8".to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn posix_shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+fn run_helper(args: &[&str]) -> Result<String, String> {
+    if platform::is_elevated() {
+        return run_cli(args);
+    }
+    let cli = cli_binary()?;
+    let cli_str = cli
+        .to_str()
+        .ok_or_else(|| "CLI path is not valid UTF-8".to_string())?;
+    let mut shell_cmd = posix_shell_quote(cli_str);
+    for arg in args {
+        shell_cmd.push(' ');
+        shell_cmd.push_str(&posix_shell_quote(arg));
+    }
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges without altering line endings",
+        applescript_escape(&shell_cmd)
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|error| format!("cannot run osascript: {}", error))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        if message.contains("User canceled") || message.contains("(-128)") {
+            return Err("Administrator authorization was canceled.".to_string());
+        }
+        return Err(if message.is_empty() {
+            format!("helper exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+
+    String::from_utf8(output.stdout).map_err(|_| "helper output is not UTF-8".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|ch| ch == ' ' || ch == '\t' || ch == '"' || ch == '\n' || ch == '\r')
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn parse_helper_result(raw: &str) -> Result<String, String> {
+    use wifi_auto_login_core::util::base64_decode;
+
+    let mut exit_code: Option<i32> = None;
+    let mut stdout_bytes: Vec<u8> = Vec::new();
+    let mut stderr_bytes: Vec<u8> = Vec::new();
+
+    for line in raw.lines() {
+        if let Some(value) = line.strip_prefix("exit:") {
+            exit_code = value.trim().parse::<i32>().ok();
+        } else if let Some(value) = line.strip_prefix("stdout:") {
+            if !value.is_empty() {
+                stdout_bytes = base64_decode(value)
+                    .ok_or_else(|| "helper stdout payload is corrupted".to_string())?;
+            }
+        } else if let Some(value) = line.strip_prefix("stderr:") {
+            if !value.is_empty() {
+                stderr_bytes = base64_decode(value)
+                    .ok_or_else(|| "helper stderr payload is corrupted".to_string())?;
+            }
+        }
+    }
+
+    let code = exit_code.ok_or_else(|| "helper did not report an exit code".to_string())?;
+    if code != 0 {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("helper exited with code {}", code)
+        } else {
+            message.to_string()
+        });
+    }
+
+    String::from_utf8(stdout_bytes).map_err(|_| "helper output is not UTF-8".to_string())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(non_snake_case, non_camel_case_types)]
+fn run_helper(args: &[&str]) -> Result<String, String> {
+    if platform::is_elevated() {
+        return run_cli(args);
+    }
+
+    #[repr(C)]
+    struct SHELLEXECUTEINFOW {
+        cbSize: u32,
+        fMask: u32,
+        hwnd: isize,
+        lpVerb: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShow: i32,
+        hInstApp: isize,
+        lpIDList: *mut std::ffi::c_void,
+        lpClass: *const u16,
+        hkeyClass: isize,
+        dwHotKey: u32,
+        hIconOrMonitor: isize,
+        hProcess: isize,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
+        fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    let cli = cli_binary()?;
+    let cli_str = cli
+        .to_str()
+        .ok_or_else(|| "CLI path is not valid UTF-8".to_string())?;
+    let stage_dir = private_stage_dir()?;
+    let result_path = stage_dir.join("result.txt");
+    let result_str = result_path
+        .to_str()
+        .ok_or_else(|| "result path is not valid UTF-8".to_string())?;
+
+    let mut param_parts = vec![
+        quote_windows_arg("--helper-out"),
+        quote_windows_arg(result_str),
+    ];
+    for arg in args {
+        param_parts.push(quote_windows_arg(arg));
+    }
+    let params = param_parts.join(" ");
+
+    let verb_w = to_wide_null("runas");
+    let file_w = to_wide_null(cli_str);
+    let params_w = to_wide_null(&params);
+
+    let result = (|| {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            hwnd: 0,
+            lpVerb: verb_w.as_ptr(),
+            lpFile: file_w.as_ptr(),
+            lpParameters: params_w.as_ptr(),
+            lpDirectory: std::ptr::null(),
+            nShow: SW_HIDE,
+            hInstApp: 0,
+            lpIDList: std::ptr::null_mut(),
+            lpClass: std::ptr::null(),
+            hkeyClass: 0,
+            dwHotKey: 0,
+            hIconOrMonitor: 0,
+            hProcess: 0,
+        };
+
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err("Administrator authorization (UAC) was canceled.".to_string());
+            }
+            return Err(format!("UAC elevation failed (Windows error {})", err));
+        }
+
+        let mut process_exit = 1u32;
+        if info.hProcess != 0 {
+            unsafe {
+                WaitForSingleObject(info.hProcess, INFINITE);
+                GetExitCodeProcess(info.hProcess, &mut process_exit);
+                CloseHandle(info.hProcess);
+            }
+        }
+
+        let raw = fs::read_to_string(&result_path).map_err(|error| {
+            format!(
+                "elevated helper exited with code {} and produced no output: {}",
+                process_exit, error
+            )
+        })?;
+        parse_helper_result(&raw)
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn run_helper(args: &[&str]) -> Result<String, String> {
     if platform::is_elevated() {
         return run_cli(args);
@@ -1499,12 +1805,11 @@ fn run_helper(args: &[&str]) -> Result<String, String> {
     )
 }
 
-fn load_system_config() -> Result<AppConfig, String> {
-    let dump = run_helper(&["--dump-config"])?;
-    parse_dump(&dump)
+fn save_system_config(config: &AppConfig) -> Result<String, String> {
+    run_staged_system_helper(config, "--apply-config")
 }
 
-fn save_system_config(config: &AppConfig) -> Result<String, String> {
+fn run_staged_system_helper(config: &AppConfig, subcommand: &str) -> Result<String, String> {
     let directory = private_stage_dir()?;
     let stage = directory.join("config.ini");
 
@@ -1513,7 +1818,7 @@ fn save_system_config(config: &AppConfig) -> Result<String, String> {
         let stage = stage
             .to_str()
             .ok_or_else(|| "staging path is not valid UTF-8".to_string())?;
-        run_helper(&["--apply-config", stage])
+        run_helper(&[subcommand, stage])
     })();
 
     let _ = fs::remove_dir_all(&directory);
@@ -1784,6 +2089,8 @@ mod tests {
         assert!(is_connected_to(Some("Office"), "Office"));
         assert!(!is_connected_to(Some("Office"), "office"));
         assert!(!is_connected_to(None, "Office"));
+        assert!(can_use_active_wifi(None, "Office", true));
+        assert!(!can_use_active_wifi(Some("Cafe"), "Office", true));
     }
 
     #[test]

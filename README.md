@@ -1,202 +1,210 @@
-# Wi-Fi Hotspot Auto-Login Manager
+# Wi-Fi Auto-Login
 
-A small native Rust utility that keeps you signed in to MikroTik-style Wi-Fi
-captive portals. It stores credentials for multiple networks, watches the
-connection from a background daemon, and logs in again whenever the portal
-drops the session.
+A small, native app that keeps you signed in to MikroTik-style Wi-Fi captive
+portals. Add your hotspot credentials once, turn on the background service, and
+it automatically logs you back in whenever the portal signs you out—even if a
+VPN is connected.
 
-The daemon is intentionally tiny: no webview, no runtime, no GPU. The CLI/TUI
-binary is the primary build. A Slint graphical interface ships as a separate,
-unprivileged binary and uses the CLI only for narrow elevated operations.
-
----
-
-## Support matrix
-
-| Platform | GUI | TUI / daemon | Status |
-|---|---|---|---|
-| Windows 10/11 x64 | Yes (Slint) | Yes | Modern build (`runas` GUI elevation pending) |
-| Windows 7/8/8.1 x86/x64 | No | Yes | Legacy TUI build (`legacy/build-windows.sh`) |
-| Windows XP | No | No | Out of scope |
-| Linux x64 (X11/Wayland) | Yes (Slint) | Yes | Modern build |
-| Linux headless / server | No | Yes | Use `--tui` |
-| macOS 11+ (Apple Silicon / Intel) | Yes (Slint) | Yes (`launchd`) | Adapter implemented; hardware validation pending |
-
-**If the GUI is unavailable, use `--tui`.** The TUI works over SSH, on servers,
-and on older Windows systems where the graphical interface is not supported.
-Running `wifi-auto-login` with no arguments or `--gui` launches a sibling
-`wifi-auto-login-gui` binary when present, and falls back to `--tui` in an
-interactive terminal.
+- **No bloat**: Tiny native binaries with no browser/webview, Electron runtime, or GPU requirement.
+- **VPN-safe**: Portal requests bind directly to your physical Wi-Fi interface so VPN/TUN connections don't capture the login.
+- **Multi-user & headless friendly**: Works as a desktop app (GUI), an interactive terminal wizard (`--tui` over SSH or on servers), or a one-command CLI.
 
 ---
 
-## Features
+## Download & Install
 
-- **Unified network manager** — scans nearby Wi-Fi networks automatically on
-  launch and organizes `CURRENT`, `SAVED`, and `AVAILABLE` networks in one list,
-  plus hidden network entry. Wi-Fi association and PSKs remain OS-managed.
-- **Per-profile activation & availability** — enable or pause auto-login per
-  profile, and choose **Personal (this user)** or **System-wide (all users)**
-  (restricted automatically to users with sudo/admin rights).
-- **Multi-user safe** — per-user daemons store credentials privately per OS user
-  and stand by whenever another user holds the active desktop session. On the
-  same SSID, an active user's Personal profile takes precedence over System.
-- **TUN/VPN bypass** — portal requests bind directly to the physical Wi-Fi
-  address, so a VPN or TUN interface cannot capture the login.
-- **Encrypted credentials** — Windows DPAPI (machine scope) or a per-install
-  ChaCha20-Poly1305 key on Linux and macOS, with owner-only file permissions.
-- **HTTP-first captive portals** — bare hosts and `http://` work out of the box.
-  `https://` is explicit; until TLS lands it falls back to HTTP port 80 with a
-  one-time warning and never sends plaintext to port 443.
-- **Background watchdog** — `systemd` (system or per-user) on Linux, Task
-  Scheduler on Windows, `launchd` (LaunchDaemon or LaunchAgent) on macOS.
-- **Live activity log & bounded rotation** — 250 KiB cap with atomic rotation;
-  router-controlled text is sanitized before reaching the terminal, GUI, or log.
-- **No AVX requirement** — release builds target the x86-64 baseline.
+Grab the file for your system from the [Releases](../../releases) page:
+
+### Ubuntu / Debian (`.deb`)
+
+- **Desktop (GUI + CLI + background service)**: download `wifi-auto-login-gui_<version>_amd64.deb` and double-click it, or install from a terminal:
+  ```bash
+  sudo apt install ./wifi-auto-login-gui_<version>_amd64.deb
+  ```
+  Launch **Wi-Fi Auto-Login** from your application menu or run `wifi-auto-login-gui`.
+- **Headless / server (CLI + TUI + background service, no GUI)**:
+  ```bash
+  sudo apt install ./wifi-auto-login_<version>_amd64.deb
+  ```
+
+### Fedora / RHEL / openSUSE (`.rpm`)
+
+- **Desktop (GUI + CLI + background service)**:
+  ```bash
+  # Fedora / RHEL / Rocky / Alma
+  sudo dnf install ./wifi-auto-login-gui-<version>-1.x86_64.rpm
+
+  # openSUSE
+  sudo zypper install ./wifi-auto-login-gui-<version>-1.x86_64.rpm
+  ```
+- **Headless / server (CLI + TUI + background service, no GUI)**:
+  ```bash
+  sudo dnf install ./wifi-auto-login-<version>-1.x86_64.rpm
+  ```
+
+### Arch Linux / Manjaro (`.pkg.tar.zst`)
+
+- **Desktop (GUI + CLI + background service)**:
+  ```bash
+  sudo pacman -U ./wifi-auto-login-gui-<version>-1-x86_64.pkg.tar.zst
+  ```
+- **Headless / server (CLI + TUI + background service, no GUI)**:
+  ```bash
+  sudo pacman -U ./wifi-auto-login-<version>-1-x86_64.pkg.tar.zst
+  ```
+
+### Other Linux distributions (`.tar.gz`)
+
+Download `wifi-auto-login-linux-x86_64.tar.gz`, extract it, and keep both
+`wifi-auto-login` and `wifi-auto-login-gui` in the same folder (for example,
+`/usr/local/bin` or `~/.local/bin`):
+
+```bash
+tar -xzf wifi-auto-login-linux-x86_64.tar.gz
+./wifi-auto-login-gui
+```
+
+> **Requirements on Linux:** `iproute2` (`ip`) is required; `NetworkManager`
+> (`nmcli`) is used for Wi-Fi network scanning; `systemd` is used for
+> **Start service** / `--daemon-start`; `polkit` (`pkexec`) is used for
+> **System-wide** changes in the GUI.
+
+### Windows 10 / 11 (64-bit)
+
+- **Installer (recommended)**: download and run `wifi-auto-login-setup-<version>-x64.exe`, then open **Wi-Fi Auto-Login** from the Start menu.
+- **Portable ZIP**: extract `wifi-auto-login-windows-x86_64.zip` and keep `wifi-auto-login-gui.exe` and `wifi-auto-login.exe` in the same folder.
+
+Launch **Wi-Fi Auto-Login** normally—**Personal (this user)** profiles and the per-user background service work without administrator rights. **System-wide (all users)** changes automatically prompt with Windows UAC when needed.
+
+### Windows 7 / 8 / 8.1 (Terminal UI only)
+
+Download `wifi-auto-login-x86_64-pc-windows-gnu.exe` (64-bit) or
+`wifi-auto-login-i686-pc-windows-gnu.exe` (32-bit) and run it from Command Prompt:
+
+```bat
+wifi-auto-login-x86_64-pc-windows-gnu.exe --tui
+```
+
+Run as your normal user for **Personal** profiles, or from an Administrator Command Prompt for **System-wide** profiles.
+
+### macOS (Apple Silicon & Intel)
+
+- **Desktop App (recommended)**: download `wifi-auto-login-macos-arm64.dmg` (Apple Silicon) or `wifi-auto-login-macos-x86_64.dmg` (Intel), drag **Wi-Fi Auto-Login.app** to **Applications**, and open it.
+- **CLI / Terminal tarball**: download `wifi-auto-login-macos-arm64.tar.gz` or `wifi-auto-login-macos-x86_64.tar.gz` and extract both binaries into the same folder.
+
+- Because the app is not Apple-notarized, right-click **Wi-Fi Auto-Login.app** → **Open** on the first launch (or allow it in **System Settings → Privacy & Security**; for `.tar.gz`, run `xattr -dr com.apple.quarantine wifi-auto-login wifi-auto-login-gui`).
+- **Personal (this user)** profiles work with no password prompt; **System-wide (all users)** changes prompt with the native macOS Touch ID / password dialog.
+- On macOS 14.4+, Apple hides Wi-Fi SSIDs (`<redacted>`) without Location Services permission. Click **+ Add hidden network** in the GUI (or `[C] Custom SSID` in `--tui`) to save your network; **Test login**, **Auto-detect**, and the background service still work via your active Wi-Fi interface when a single profile is enabled or its portal URL matches your Wi-Fi gateway.
 
 ---
 
-## Quick start
+## How to Use
 
-### Linux
+> **Note:** Connect to the Wi-Fi network in your OS Wi-Fi settings first. This
+> app handles the **captive-portal username/password login** after you join the
+> Wi-Fi network—it does not manage Wi-Fi WPA/PSK passwords.
 
-```bash
-cargo build --release
-sudo ./target/release/wifi-auto-login --install "Office Wi-Fi" alice
-# Password is prompted (or pipe it: echo "$PASSWORD" | ...)
-```
+### Using the Desktop App (GUI)
 
-Then use the manager:
+1. Open **Wi-Fi Auto-Login** (`wifi-auto-login-gui`, or run `wifi-auto-login` with no arguments).
+2. In the **Networks** list on the left, pick your Wi-Fi network (or click **+ Add hidden network** to type an SSID manually).
+3. Enter your hotspot **Username** and **Password**.
+4. Leave **Gateway URL** blank (or click **Auto-detect**) unless your portal uses a specific URL or port.
+   - Bare hosts (`10.0.0.1`) and `http://` work directly.
+   - Explicit `https://` portals currently fall back to HTTP port 80 with a one-time warning.
+5. Choose **Availability**:
+   - **Personal (this user)** — saves privately in your user account and runs your personal background service without needing an admin/sudo password.
+   - **System-wide (all users)** — available only to sudo/admin users; runs for all users and before sign-in (prompts with `pkexec` on Linux, UAC on Windows, or Touch ID/password on macOS).
+6. Make sure **Enable auto-login for this network** is checked, then click **Save**.
+7. Click **Test login** to verify your credentials right away.
+8. Under **Background service**, click **Start service** so it keeps checking and re-logging in automatically.
+   - You can adjust **Check interval** (`5`–`3600` seconds, default `15`) and click **Apply** anytime.
+   - Live status and login attempts appear in the **Activity log** panel.
 
-```bash
-wifi-auto-login --tui           # interactive terminal UI
-wifi-auto-login --status        # connection + daemon status
-wifi-auto-login --test          # one-shot login on the current network
-```
+### Using the Terminal Wizard (`--tui`)
 
-Run `--tui` as your normal user to edit `~/.config/hotspot-login/config.ini` and
-manage your personal `systemd --user` daemon; run it with `sudo` to edit
-`/etc/hotspot-login/config.ini` and manage the system-wide daemon.
-
-#### GUI
-
-The GUI is a separate unprivileged binary:
-
-```bash
-cargo build --release --manifest-path crates/gui/Cargo.toml
-cp target/release/wifi-auto-login crates/gui/target/release/
-./crates/gui/target/release/wifi-auto-login-gui
-```
-
-- **Personal profiles** are saved to your home config and use your per-user
-  daemon with no `pkexec` prompt.
-- **System-wide profiles** are available only to sudo/admin users (`pkexec`
-  prompts only when saving, deleting, testing stored system secrets, or
-  starting/stopping the system daemon). Password-free redacted system metadata
-  (`/var/lib/hotspot-login/profiles.tsv`, `0640 root:<admin_group>`) lets
-  sudo-capable users view system profiles on launch without an extra prompt.
-- **Multi-user Start / Stop behavior**:
-  - Non-admin users' **Start / Stop service** button controls only their own
-    per-user daemon and never affects other users or the system daemon.
-  - Sudo/admin users' **Start / Stop service** button orchestrates their
-    personal daemon and/or the shared system daemon based on enabled profiles.
-  - For a development debug run, pass
-    `WIFI_AUTO_LOGIN_CLI=$PWD/target/release/wifi-auto-login cargo run --manifest-path crates/gui/Cargo.toml`
-    (the env override is compiled out of release builds).
-
-### Windows
-
-Run from a terminal (PowerShell or `cmd`):
-
-```powershell
-cargo build --release
-.\target\release\wifi-auto-login.exe --install "Office Wi-Fi" alice
-```
-
-Use `--tui` on Windows 7/8/8.1 or whenever the graphical interface is
-unavailable. The daemon install copies the binary to
-`C:\Program Files\WiFi Auto Login\` and registers a Task Scheduler entry running
-as `NT AUTHORITY\SYSTEM`; administrator rights are required for that step.
-Legacy Windows 7/8 builds use Rust 1.77.2 (`legacy/build-windows.sh`).
-
-### macOS
-
-Build on macOS with:
+Ideal over SSH, on headless Linux servers, or on Windows 7/8:
 
 ```bash
-cargo build --release
-cargo build --release --manifest-path crates/gui/Cargo.toml
+wifi-auto-login --tui
 ```
 
-- Run as your normal user for `~/Library/Application Support/HotspotLogin/config.ini`
-  and the per-user LaunchAgent (`~/Library/LaunchAgents/com.wifiautologin.daemon.plist`).
-- Run with `sudo` for `/Library/Application Support/HotspotLogin/config.ini`
-  and the system LaunchDaemon (`/Library/LaunchDaemons/com.wifiautologin.daemon.plist`).
-- **macOS 14.4+/15 note**: Apple restricts Wi-Fi SSID discovery for processes
-  without Location Services authorization and returns `<redacted>`. The app
-  filters `<redacted>` out; if your SSID is hidden by the OS, use **Add hidden
-  network** in the GUI or `[C] Custom SSID` in `--tui` to enter the SSID
-  manually.
+- Run `wifi-auto-login --tui` as your normal user for **Personal** profiles, or elevated (`sudo wifi-auto-login --tui` on Linux/macOS, or an Administrator terminal on Windows) for **System-wide** profiles.
 
-### Command-line essentials
+### Using the Command Line (CLI)
+
+Quick one-step setup (prompts securely for your password, or reads it from stdin):
+
+```bash
+wifi-auto-login --install "Office Wi-Fi" alice
+# Or pipe the password non-interactively:
+echo "$PASSWORD" | wifi-auto-login --install "Office Wi-Fi" alice
+```
+
+Everyday commands:
 
 ```text
---install <ssid> <user> [url]   Save credentials and install the daemon
---save-profile <ssid> <user> [url]
---delete-profile <ssid>
---get-profile <ssid> [--show-password]
---list-profiles
---status | --test | --scan | --auto-detect
---tui | --gui
---daemon | --daemon-start | --daemon-stop
+wifi-auto-login --status                   Show current Wi-Fi, portal URL, and service state
+wifi-auto-login --test [ssid]              Run an immediate one-shot login
+wifi-auto-login --scan                     List visible and saved Wi-Fi networks
+wifi-auto-login --list-profiles            List saved network profiles
+wifi-auto-login --save-profile <ssid> <user> [url]
+wifi-auto-login --delete-profile <ssid>
+wifi-auto-login --get-profile <ssid> [--show-password]
+wifi-auto-login --daemon-start             Install and start the background service
+wifi-auto-login --daemon-stop              Stop and remove the background service
+wifi-auto-login --help                     Show all options
 ```
 
-Passwords are never accepted as arguments. They are read from stdin, or prompted
-without echo when a terminal is attached.
+Passwords are never accepted as command-line arguments; they are prompted
+without echo or read from stdin.
 
 ---
 
-## Configuration and logs
+## Troubleshooting & FAQ
+
+- **My VPN is on—will login still work?**
+  Yes. Portal requests bind directly to the physical Wi-Fi interface IPv4 address. If the Wi-Fi address is known and cannot be bound, the request aborts rather than leaking through the VPN.
+- **How do Personal vs. System-wide profiles interact on Linux/macOS?**
+  Per-user background services only run while your desktop session is active, so multiple users on the same computer never collide. If both a Personal and System-wide profile exist for the same SSID, your active Personal profile takes precedence.
+- **Can I keep the CLI and GUI in different folders?**
+  No—keep `wifi-auto-login` and `wifi-auto-login-gui` in the same directory. The `.deb`, Windows installer, ZIP, and `.tar.gz` packages already place them together.
+
+### Configuration and log locations
 
 | Platform | Config (`0600`) | Log |
 |---|---|---|
-| Linux (user) | `~/.config/hotspot-login/config.ini` | `~/.local/state/hotspot-login/hotspot.log` (`0600`) |
-| Linux (root) | `/etc/hotspot-login/config.ini` | `/var/log/hotspot-login/hotspot.log` (`0644`) |
-| macOS (user) | `~/Library/Application Support/HotspotLogin/config.ini` | `~/Library/Logs/HotspotLogin/hotspot.log` (`0600`) |
-| macOS (root) | `/Library/Application Support/HotspotLogin/config.ini` | `/var/log/hotspot-login/hotspot.log` (`0644`) |
-| Windows | `C:\ProgramData\HotspotLogin\config.ini` | `C:\ProgramData\HotspotLogin\hotspot.log` |
+| Linux (Personal) | `~/.config/hotspot-login/config.ini` | `~/.local/state/hotspot-login/hotspot.log` (`0600`) |
+| Linux (System-wide) | `/etc/hotspot-login/config.ini` | `/var/log/hotspot-login/hotspot.log` (`0644`) |
+| macOS (Personal) | `~/Library/Application Support/HotspotLogin/config.ini` | `~/Library/Logs/HotspotLogin/hotspot.log` (`0600`) |
+| macOS (System-wide) | `/Library/Application Support/HotspotLogin/config.ini` | `/var/log/hotspot-login/hotspot.log` (`0644`) |
+| Windows (Personal) | `%LOCALAPPDATA%\HotspotLogin\config.ini` | `%LOCALAPPDATA%\HotspotLogin\hotspot.log` |
+| Windows (System-wide) | `C:\ProgramData\HotspotLogin\config.ini` | `C:\ProgramData\HotspotLoginLogs\hotspot.log` |
 
-Config directories are private (`0700`, or SYSTEM/Administrators ACL on
-Windows) and config files are `0600`. On Linux/macOS, password-free redacted
-system metadata (`profiles.tsv`) is `0640 root:<admin_group>`.
-
----
-
-## Packaging & CI
-
-- **Debian/Ubuntu (`.deb`)**: `./packaging/linux/build-deb.sh` produces split
-  `wifi-auto-login_<ver>_<arch>.deb` (headless CLI/daemon/TUI) and
-  `wifi-auto-login-gui_<ver>_<arch>.deb` (Slint GUI + `.desktop` entry) packages
-  in `dist/deb/`.
-- **Windows installer**: `packaging/windows/wifi-auto-login.iss` (Inno Setup for
-  Windows 10/11 x64).
-- **Legacy Windows 7/8**: `./legacy/build-windows.sh` (Rust 1.77.2, `mingw-w64`,
-  static CRT).
-- **GitHub Actions**:
-  - `.github/workflows/ci.yml`: runs tests, clippy, Windows cross-check, legacy
-    1.77.2 build, GUI size check, and macOS checks on `main`.
-  - `.github/workflows/release.yml`: builds and publishes multi-OS release
-    assets (`.deb`, Linux tarball, Windows x64 `.zip`/installer, legacy Win7/8
-    `.exe`s, macOS arm64/x86_64 tarballs, and `SHA256SUMS.txt`) when pushing a
-    `v*` tag.
+Config directories are private (`0700`, or `SYSTEM`/Administrators ACL on Windows system config). Password-free redacted system metadata (`profiles.tsv`) lets sudo/admin users view system profiles in the GUI on launch without an immediate elevation prompt.
 
 ---
 
-## Build commands
+## Support Matrix
+
+| Platform | GUI | TUI / daemon | Notes |
+|---|---|---|---|
+| Linux x64 (X11/Wayland) | Yes (Slint) | Yes | `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` |
+| Linux headless / server | No | Yes | Use `--tui` or CLI |
+| Windows 10/11 x64 | Yes (Slint) | Yes | Installer `.exe` and `.zip` |
+| Windows 7/8/8.1 x86/x64 | No | Yes | Legacy TUI build via `legacy/build-windows.sh` |
+| Windows XP | No | No | Out of scope |
+| macOS 11+ (Apple Silicon / Intel) | Yes (Slint) | Yes (`launchd`) | `.dmg` app bundle and `.tar.gz`; hardware validation pending |
+
+---
+
+## Building from Source & Packaging
+
+### Build commands
 
 ```bash
 cargo build --release                                         # CLI + daemon + TUI
-cargo build --release --manifest-path crates/gui/Cargo.toml   # GUI
+cargo build --release --manifest-path crates/gui/Cargo.toml   # Slint GUI
 cargo test --workspace
 cargo test --manifest-path crates/gui/Cargo.toml
 cargo clippy --workspace --all-targets -- -D warnings
@@ -204,31 +212,43 @@ cargo clippy --manifest-path crates/gui/Cargo.toml --all-targets -- -D warnings
 cargo check --workspace --target x86_64-pc-windows-gnu
 ```
 
----
+To run the GUI directly from a dev build without copying binaries:
 
-## Project layout
+```bash
+WIFI_AUTO_LOGIN_CLI=$PWD/target/release/wifi-auto-login cargo run --manifest-path crates/gui/Cargo.toml
+```
+
+*(The `WIFI_AUTO_LOGIN_CLI` override is compiled out of release builds.)*
+
+### Packaging & CI
+
+- **Debian/Ubuntu (`.deb`)**: `./packaging/linux/build-deb.sh` produces `wifi-auto-login_<ver>_<arch>.deb` (headless CLI/daemon/TUI only) and `wifi-auto-login-gui_<ver>_<arch>.deb` (self-contained Slint GUI + CLI/daemon/TUI + `.desktop` entry) in `dist/deb/`.
+- **Fedora/RHEL/openSUSE (`.rpm`)**: `./packaging/linux/build-rpm.sh` produces `wifi-auto-login-<ver>-1.<arch>.rpm` and `wifi-auto-login-gui-<ver>-1.<arch>.rpm` in `dist/rpm/`.
+- **Arch/Manjaro (`.pkg.tar.zst`)**: `./packaging/linux/build-arch.sh` produces `wifi-auto-login-<ver>-1-<arch>.pkg.tar.zst` and `wifi-auto-login-gui-<ver>-1-<arch>.pkg.tar.zst` in `dist/arch/`.
+- **Windows installer**: `packaging/windows/wifi-auto-login.iss` (Inno Setup for Windows 10/11 x64).
+- **Legacy Windows 7/8**: `./legacy/build-windows.sh` (Rust 1.77.2, `mingw-w64`, static CRT).
+- **GitHub Actions**:
+  - `.github/workflows/ci.yml`: runs tests, clippy, Windows cross-check, legacy 1.77.2 build, GUI size check, and macOS checks on `main`.
+  - `.github/workflows/release.yml`: builds and publishes multi-OS release assets (`.deb`, `.rpm`, Arch `.pkg.tar.zst`, Linux tarball, Windows x64 `.zip`/installer, legacy Win7/8 `.exe`s, macOS arm64/x86_64 tarballs, and `SHA256SUMS.txt`) when pushing a `v*` tag.
+
+### Project layout
 
 ```text
 crates/core/       config, portal, network, logging, daemon, platform/{windows,linux,macos,unix}
 crates/cli/        wifi-auto-login: CLI, daemon entry point, shared TUI
 crates/gui/        wifi-auto-login-gui: Slint GUI (standalone workspace)
 legacy/            legacy Windows 7/8 build script and notes
-packaging/         Debian split-package builder, desktop entry, Inno Setup script
+packaging/         Debian .deb builder, desktop entry, Inno Setup script
 .github/workflows/ CI and v*-tag GitHub Release workflows
 ARCHITECTURE.md    workspace design, multi-user daemon model, portal policy
 SECURITY.md        threat model, encryption design, residual risks
 ```
 
----
-
-## Security notes
+## Security Notes
 
 See [SECURITY.md](SECURITY.md) for the full threat model and design details:
 
-- Credential encryption fails closed (DPAPI on Windows; `ChaCha20-Poly1305` on
-  Linux and macOS).
+- Credential encryption fails closed (DPAPI on Windows; `ChaCha20-Poly1305` on Linux and macOS).
 - Portal responses are capped at 64 KiB with 6 s timeouts and no redirects.
-- If the Wi-Fi address is known but cannot be bound, the request is aborted
-  rather than silently routed through a VPN.
-- System commands are invoked by absolute path (System32 on Windows, fixed
-  administrator-owned directories on Linux and macOS).
+- If the Wi-Fi address is known but cannot be bound, the request is aborted rather than silently routed through a VPN.
+- System commands are invoked by absolute path (`System32` on Windows, fixed administrator-owned directories on Linux and macOS).

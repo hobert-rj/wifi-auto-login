@@ -3,7 +3,7 @@
 use crate::config::{AppConfig, WifiProfile, DEFAULT_INTERVAL_SEC};
 use crate::logging::log_message;
 use crate::platform;
-use crate::portal::{do_login, is_logged_in, validate_portal};
+use crate::portal::{do_login, is_logged_in, parse_endpoint, validate_portal};
 use std::thread;
 use std::time::Duration;
 
@@ -68,7 +68,13 @@ pub fn run() {
 
         match platform::get_current_ssid() {
             Some(ssid) => handle_connected(&config, &ssid, &mut state),
-            None => handle_disconnected(&config, &mut state),
+            None => {
+                if platform::is_ssid_redacted() {
+                    handle_redacted_connected(&config, &mut state);
+                } else {
+                    handle_disconnected(&config, &mut state);
+                }
+            }
         }
 
         platform::trim_memory();
@@ -89,36 +95,91 @@ fn handle_connected(config: &AppConfig, current_ssid: &str, state: &mut DaemonSt
         .find(|profile| profile.enabled && profile.ssid.eq_ignore_ascii_case(current_ssid));
 
     match profile {
-        Some(profile) => {
-            if !platform::is_elevated() {
-                platform::claim_user_ssid(&profile.ssid);
-            } else {
-                let max_age = config.interval_sec.saturating_mul(3).max(45);
-                if let Some(claimed) = platform::active_user_claimed_ssid(max_age) {
-                    if claimed.eq_ignore_ascii_case(&profile.ssid) {
-                        if !state.yielded_ssid.eq_ignore_ascii_case(&profile.ssid) {
-                            log_message(
-                                &format!(
-                                    "Yielding '{}' to active user's personal profile.",
-                                    profile.ssid
-                                ),
-                                "INFO",
-                            );
-                            state.yielded_ssid = profile.ssid.clone();
-                        }
-                        state.last_connected_ssid = profile.ssid.clone();
-                        return;
-                    }
-                }
-            }
-            state.yielded_ssid.clear();
-            handle_configured_profile(profile, config.interval_sec, state);
-        }
+        Some(profile) => run_profile_with_claim(profile, config.interval_sec, state),
         None => {
             platform::clear_user_ssid_claim();
             state.yielded_ssid.clear();
             handle_unconfigured_network(current_ssid, state);
         }
+    }
+}
+
+fn run_profile_with_claim(profile: &WifiProfile, interval_sec: u64, state: &mut DaemonState) {
+    if !platform::is_elevated() {
+        platform::claim_user_ssid(&profile.ssid);
+    } else {
+        let max_age = interval_sec.saturating_mul(3).max(45);
+        if let Some(claimed) = platform::active_user_claimed_ssid(max_age) {
+            if claimed.eq_ignore_ascii_case(&profile.ssid) {
+                if !state.yielded_ssid.eq_ignore_ascii_case(&profile.ssid) {
+                    log_message(
+                        &format!(
+                            "Yielding '{}' to active user's personal profile.",
+                            profile.ssid
+                        ),
+                        "INFO",
+                    );
+                    state.yielded_ssid = profile.ssid.clone();
+                }
+                state.last_connected_ssid = profile.ssid.clone();
+                return;
+            }
+        }
+    }
+    state.yielded_ssid.clear();
+    handle_configured_profile(profile, interval_sec, state);
+}
+
+fn select_redacted_profile<'a>(
+    config: &'a AppConfig,
+    gateway_url: &str,
+) -> Option<&'a WifiProfile> {
+    let enabled: Vec<&WifiProfile> = config
+        .profiles
+        .values()
+        .filter(|profile| profile.enabled)
+        .collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    if enabled.len() == 1 {
+        return Some(enabled[0]);
+    }
+    let gateway_host = parse_endpoint(gateway_url).ok().map(|endpoint| endpoint.host);
+    if let Some(ref gw_host) = gateway_host {
+        let matches: Vec<&WifiProfile> = enabled
+            .iter()
+            .copied()
+            .filter(|profile| {
+                parse_endpoint(&profile.portal_host)
+                    .ok()
+                    .map(|endpoint| endpoint.host.eq_ignore_ascii_case(gw_host))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    None
+}
+
+fn handle_redacted_connected(config: &AppConfig, state: &mut DaemonState) {
+    let gateway_url = platform::get_default_gateway_url();
+    if let Some(profile) = select_redacted_profile(config, &gateway_url) {
+        run_profile_with_claim(profile, config.interval_sec, state);
+        return;
+    }
+
+    platform::clear_user_ssid_claim();
+    state.yielded_ssid.clear();
+    if state.last_connected_ssid != "<redacted>" {
+        log_message(
+            "Wi-Fi is connected, but the OS hid the SSID (<redacted>) and multiple profiles are enabled. Standing by.",
+            "WARN",
+        );
+        state.last_connected_ssid = "<redacted>".to_string();
+        state.last_login_state = false;
     }
 }
 
@@ -228,5 +289,47 @@ fn handle_disconnected(config: &AppConfig, state: &mut DaemonState) {
         );
         state.last_connected_ssid.clear();
         state.last_login_state = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(ssid: &str, portal_host: &str, enabled: bool) -> WifiProfile {
+        WifiProfile {
+            ssid: ssid.to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            portal_host: portal_host.to_string(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn redacted_selection_picks_single_enabled_or_gateway_match() {
+        let mut config = AppConfig::default();
+        config
+            .profiles
+            .insert("a".to_string(), profile("Hotspot A", "http://10.10.15.1", true));
+        config
+            .profiles
+            .insert("b".to_string(), profile("Hotspot B", "http://192.168.88.1", false));
+
+        assert_eq!(
+            select_redacted_profile(&config, "http://192.168.1.1").map(|p| p.ssid.as_str()),
+            Some("Hotspot A")
+        );
+
+        config
+            .profiles
+            .get_mut("b")
+            .unwrap()
+            .enabled = true;
+        assert_eq!(
+            select_redacted_profile(&config, "http://192.168.88.1").map(|p| p.ssid.as_str()),
+            Some("Hotspot B")
+        );
+        assert!(select_redacted_profile(&config, "http://10.0.0.1").is_none());
     }
 }

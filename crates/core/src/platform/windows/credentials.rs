@@ -35,13 +35,19 @@ pub fn encrypt_credential(plain: &str) -> Result<String, String> {
             pbData: null_mut(),
         };
 
+        let flags = if super::is_elevated() {
+            CRYPTPROTECT_LOCAL_MACHINE
+        } else {
+            0
+        };
+
         if CryptProtectData(
             &input_blob,
             null_mut(),
             &entropy_blob,
             null_mut(),
             null_mut(),
-            CRYPTPROTECT_LOCAL_MACHINE,
+            flags,
             &mut output_blob,
         ) == 0
         {
@@ -99,13 +105,19 @@ pub fn decrypt_credential(cipher_text: &str) -> Result<String, String> {
             pbData: null_mut(),
         };
 
+        let flags = if super::is_elevated() {
+            CRYPTPROTECT_LOCAL_MACHINE
+        } else {
+            0
+        };
+
         if CryptUnprotectData(
             &input_blob,
             null_mut(),
             &entropy_blob,
             null_mut(),
             null_mut(),
-            CRYPTPROTECT_LOCAL_MACHINE,
+            flags,
             &mut output_blob,
         ) == 0
         {
