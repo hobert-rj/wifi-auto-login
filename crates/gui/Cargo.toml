@@ -5,7 +5,7 @@
 
 [package]
 name = "wifi-auto-login-gui"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 license = "MIT"
 description = "Graphical interface for the Wi-Fi captive-portal auto-login manager"
