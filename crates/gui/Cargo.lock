@@ -4900,14 +4900,14 @@ dependencies = [
 
 [[package]]
 name = "wifi-auto-login-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chacha20poly1305",
 ]
 
 [[package]]
 name = "wifi-auto-login-gui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "fontique",
  "slint",
