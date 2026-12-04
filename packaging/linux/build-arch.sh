@@ -78,13 +78,21 @@ optdepend = systemd: background user and system service management
 conflict = wifi-auto-login-gui
 EOF
 chmod 0644 "$CLI_PKG/.PKGINFO"
+cat > "$CLI_PKG/.INSTALL" <<'EOF'
+post_upgrade() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl try-restart wifi-auto-login.service || true
+    fi
+}
+EOF
 
 run_as_root_or_fakeroot bash -c '
     set -euo pipefail
     chown -R 0:0 "$1" 2>/dev/null || true
     cd "$1"
     bsdtar -czf .MTREE --format=mtree --options="!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link" .PKGINFO usr
-    LC_ALL=C bsdtar -cf - .PKGINFO .MTREE usr | zstd -q -19 -o "$2"
+    LC_ALL=C bsdtar -cf - .PKGINFO .INSTALL .MTREE usr | zstd -q -19 -o "$2"
 ' _ "$CLI_PKG" "$PWD/$OUT_DIR/wifi-auto-login-${VERSION}-1-${ARCH}.pkg.tar.zst"
 
 # ---- Self-contained Slint GUI + CLI/daemon package ----
@@ -122,13 +130,21 @@ provides = wifi-auto-login=$VERSION-1
 conflict = wifi-auto-login
 EOF
 chmod 0644 "$GUI_PKG/.PKGINFO"
+cat > "$GUI_PKG/.INSTALL" <<'EOF'
+post_upgrade() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl try-restart wifi-auto-login.service || true
+    fi
+}
+EOF
 
 run_as_root_or_fakeroot bash -c '
     set -euo pipefail
     chown -R 0:0 "$1" 2>/dev/null || true
     cd "$1"
     bsdtar -czf .MTREE --format=mtree --options="!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link" .PKGINFO usr
-    LC_ALL=C bsdtar -cf - .PKGINFO .MTREE usr | zstd -q -19 -o "$2"
+    LC_ALL=C bsdtar -cf - .PKGINFO .INSTALL .MTREE usr | zstd -q -19 -o "$2"
 ' _ "$GUI_PKG" "$PWD/$OUT_DIR/wifi-auto-login-gui-${VERSION}-1-${ARCH}.pkg.tar.zst"
 
 ls -lh "$OUT_DIR"

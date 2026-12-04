@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 const LABEL: &str = "com.wifiautologin.daemon";
 const SYSTEM_PLIST: &str = "/Library/LaunchDaemons/com.wifiautologin.daemon.plist";
+const SYSTEM_RUNTIME_DIR: &str = "/var/run/wifi-auto-login";
 const INSTALLED_BINARY: &str = "/usr/local/bin/wifi-auto-login";
 
 const USER_PLIST_REL: &str = "Library/LaunchAgents/com.wifiautologin.daemon.plist";
@@ -84,7 +85,7 @@ fn user_service_target() -> String {
 
 pub fn get_pid_path() -> PathBuf {
     if is_root() {
-        PathBuf::from("/var/run/wifi-auto-login.pid")
+        PathBuf::from(SYSTEM_RUNTIME_DIR).join("daemon.pid")
     } else {
         super::get_config_path().with_file_name("daemon.pid")
     }
@@ -108,25 +109,74 @@ pub fn write_pid_file() {
 
 pub fn remove_pid_file() {
     let _ = fs::remove_file(get_pid_path());
+    if is_root() {
+        let _ = fs::remove_dir(SYSTEM_RUNTIME_DIR);
+    }
 }
 
-fn live_daemon_pid() -> Option<u32> {
-    let contents = fs::read_to_string(get_pid_path()).ok()?;
+fn live_daemon_pid_at(path: &Path) -> Option<u32> {
+    let contents = fs::read_to_string(path).ok()?;
     let pid = contents.trim().parse::<u32>().ok()?;
-    // Signal 0 checks process existence on POSIX without disturbing it.
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+    let pid_arg = pid.to_string();
+    let output = command("ps")?
+        .args(["-p", pid_arg.as_str(), "-o", "command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    if unsafe { kill(pid as i32, 0) } == 0 {
+
+    let command_line = String::from_utf8_lossy(&output.stdout);
+    let command_line = command_line.trim();
+    if !command_line.contains("--daemon") {
+        return None;
+    }
+
+    let mut expected_paths = vec![PathBuf::from(INSTALLED_BINARY)];
+    if let Ok(path) = user_installed_binary() {
+        expected_paths.push(path);
+    }
+    if let Ok(path) = std::env::current_exe() {
+        expected_paths.push(path);
+    }
+    let executable = command_line
+        .split_once(" --daemon")
+        .map(|(path, _)| path)
+        .unwrap_or(command_line)
+        .trim_matches('"');
+    if expected_paths.iter().any(|path| {
+        let path = path.to_string_lossy();
+        executable == path
+            || executable.ends_with(&format!("/{}", path.trim_start_matches('/')))
+    }) {
         Some(pid)
     } else {
         None
     }
 }
 
+fn live_daemon_pid() -> Option<u32> {
+    live_daemon_pid_at(&get_pid_path())
+}
+
+fn wait_for<F: Fn() -> bool>(timeout: std::time::Duration, check: F) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if check() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 pub fn is_system_daemon_running() -> bool {
     if let Ok(output) = launchctl(&["print", &system_domain()]) {
-        if output.status.success() {
+        if output.status.success()
+            && live_daemon_pid_at(&PathBuf::from(SYSTEM_RUNTIME_DIR).join("daemon.pid")).is_some()
+        {
             return true;
         }
     }
@@ -138,7 +188,7 @@ pub fn is_user_daemon_running() -> bool {
         return false;
     }
     if let Ok(output) = launchctl(&["print", &user_service_target()]) {
-        if output.status.success() {
+        if output.status.success() && live_daemon_pid().is_some() {
             return true;
         }
     }
@@ -237,11 +287,19 @@ fn start_system_daemon_service() -> Result<String, String> {
     let _ = fs::set_permissions(SYSTEM_PLIST, fs::Permissions::from_mode(0o644));
 
     let _ = launchctl(&["bootout", &system_domain()]);
+    let _ = launchctl(&["enable", &system_domain()]);
     let output = launchctl(&["bootstrap", "system", SYSTEM_PLIST])?;
     if !output.status.success() {
         return Err(format!(
             "launchctl bootstrap system failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    if !wait_for(std::time::Duration::from_secs(10), is_system_daemon_running) {
+        return Err(format!(
+            "System LaunchDaemon '{}' was loaded but did not start.",
+            LABEL
         ));
     }
 
@@ -272,12 +330,20 @@ fn start_user_daemon_service() -> Result<String, String> {
     let _ = fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644));
 
     let _ = launchctl(&["bootout", &user_service_target()]);
+    let _ = launchctl(&["enable", &user_service_target()]);
     let plist_str = plist_path.to_string_lossy().into_owned();
     let output = launchctl(&["bootstrap", &user_domain(), &plist_str])?;
     if !output.status.success() {
         return Err(format!(
             "launchctl bootstrap user failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    if !wait_for(std::time::Duration::from_secs(10), is_user_daemon_running) {
+        return Err(format!(
+            "User LaunchAgent '{}' was loaded but did not start.",
+            LABEL
         ));
     }
 

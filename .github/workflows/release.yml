@@ -78,7 +78,7 @@ jobs:
           Copy-Item README.md, SECURITY.md dist/zip-stage/
           Compress-Archive -Path dist/zip-stage/* -DestinationPath dist/release/wifi-auto-login-windows-x86_64.zip -Force
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
-          $appVersion = if ($versionLine) { $versionLine.Matches[0].Groups[1].Value } else { "1.0.2" }
+          $appVersion = if ($versionLine) { $versionLine.Matches[0].Groups[1].Value } else { "1.0.3" }
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"

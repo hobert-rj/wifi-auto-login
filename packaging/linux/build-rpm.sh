@@ -72,6 +72,12 @@ not intercept portal traffic.
 rm -rf %{buildroot}
 install -D -m 0755 %{_sourcedir}/wifi-auto-login %{buildroot}/usr/bin/wifi-auto-login
 
+%post
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    systemctl try-restart wifi-auto-login.service >/dev/null 2>&1 || :
+fi
+
 %files
 %attr(0755, root, root) /usr/bin/wifi-auto-login
 EOF
@@ -105,6 +111,12 @@ rm -rf %{buildroot}
 install -D -m 0755 %{_sourcedir}/wifi-auto-login %{buildroot}/usr/bin/wifi-auto-login
 install -D -m 0755 %{_sourcedir}/wifi-auto-login-gui %{buildroot}/usr/bin/wifi-auto-login-gui
 install -D -m 0644 %{_sourcedir}/wifi-auto-login.desktop %{buildroot}/usr/share/applications/wifi-auto-login.desktop
+
+%post
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    systemctl try-restart wifi-auto-login.service >/dev/null 2>&1 || :
+fi
 
 %files
 %attr(0755, root, root) /usr/bin/wifi-auto-login

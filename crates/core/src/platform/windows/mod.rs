@@ -61,6 +61,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
 
 use win32::{
     from_wide, GetConsoleMode, GetCurrentProcess, GetLocalTime, GetStdHandle, GetSystemDirectoryW,
@@ -258,8 +259,66 @@ pub fn restrict_admin_metadata_permissions(path: &Path) -> Result<(), String> {
     restrict_readable_log_permissions(path)
 }
 
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(15);
+
+pub(super) fn system_heartbeat_path() -> PathBuf {
+    get_system_log_path().with_file_name("daemon.heartbeat")
+}
+
+pub(super) fn user_heartbeat_path() -> PathBuf {
+    user_data_dir().join("daemon.heartbeat")
+}
+
+fn write_heartbeat(path: &Path) {
+    let _ = fs::write(path, format!("{}\n", std::process::id()));
+}
+
+fn heartbeat_is_fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age <= HEARTBEAT_MAX_AGE)
+}
+
+pub(super) fn system_heartbeat_is_fresh() -> bool {
+    heartbeat_is_fresh(&system_heartbeat_path())
+}
+
+pub(super) fn user_heartbeat_is_fresh() -> bool {
+    heartbeat_is_fresh(&user_heartbeat_path())
+}
+
+pub(super) fn remove_heartbeat(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// The daemon writes a heartbeat that is readable by the interactive user.
+/// Status checks can then work from a non-elevated GUI, which cannot reliably
+/// open or inspect a process running as `NT AUTHORITY\SYSTEM`.
 pub fn write_pid_file() {
-    // The Task Scheduler owns the daemon process; no PID file is needed.
+    let system = is_elevated();
+    let path = if system {
+        system_heartbeat_path()
+    } else {
+        user_heartbeat_path()
+    };
+    if let Some(dir) = path.parent() {
+        let _ = if system {
+            prepare_readable_log_dir(dir)
+        } else {
+            prepare_private_dir(dir)
+        };
+    }
+    write_heartbeat(&path);
+    if system {
+        let _ = restrict_readable_log_permissions(&path);
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(HEARTBEAT_INTERVAL);
+        write_heartbeat(&path);
+    });
 }
 
 /// Restricts an existing system file to SYSTEM and Administrators.

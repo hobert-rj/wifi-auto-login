@@ -180,12 +180,13 @@ export component AppWindow inherits Window {
                                 border-radius: 9px;
                                 background: #f2f3f5;
 
-                                Text {
-                                    text: "⟳";
-                                    font-size: 20px;
-                                    color: root.busy ? #aeaeb2 : #0a84ff;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                Image {
+                                    source: @image-url("refresh.png");
+                                    width: 18px;
+                                    height: 18px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    opacity: root.busy ? 0.35 : 1.0;
                                 }
                                 TouchArea {
                                     enabled: !root.busy;

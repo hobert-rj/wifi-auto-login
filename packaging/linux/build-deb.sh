@@ -43,6 +43,16 @@ mkdir -p "$CLI_PKG/DEBIAN" "$CLI_PKG/usr/bin"
 chmod 0755 "$CLI_PKG" "$CLI_PKG/DEBIAN" "$CLI_PKG/usr" "$CLI_PKG/usr/bin"
 cp "$CLI_BIN" "$CLI_PKG/usr/bin/wifi-auto-login"
 chmod 0755 "$CLI_PKG/usr/bin/wifi-auto-login"
+cat > "$CLI_PKG/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl try-restart wifi-auto-login.service || true
+fi
+exit 0
+EOF
+chmod 0755 "$CLI_PKG/DEBIAN/postinst"
 if command -v strip >/dev/null 2>&1; then
     strip "$CLI_PKG/usr/bin/wifi-auto-login" || true
 fi
@@ -72,6 +82,16 @@ mkdir -p "$GUI_PKG/DEBIAN" "$GUI_PKG/usr/bin" "$GUI_PKG/usr/share/applications"
 chmod 0755 "$GUI_PKG" "$GUI_PKG/DEBIAN" "$GUI_PKG/usr" "$GUI_PKG/usr/bin" "$GUI_PKG/usr/share" "$GUI_PKG/usr/share/applications"
 cp "$CLI_BIN" "$GUI_PKG/usr/bin/wifi-auto-login"
 chmod 0755 "$GUI_PKG/usr/bin/wifi-auto-login"
+cat > "$GUI_PKG/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl try-restart wifi-auto-login.service || true
+fi
+exit 0
+EOF
+chmod 0755 "$GUI_PKG/DEBIAN/postinst"
 cp "$GUI_BIN" "$GUI_PKG/usr/bin/wifi-auto-login-gui"
 chmod 0755 "$GUI_PKG/usr/bin/wifi-auto-login-gui"
 if command -v strip >/dev/null 2>&1; then

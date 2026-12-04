@@ -98,10 +98,10 @@ pub fn terminal_supports_ansi() -> bool {
         && std::env::var("TERM").map_or(true, |term| term != "dumb")
 }
 
-/// Creates a TCP stream bound to the physical Wi-Fi address, if known.
+/// Creates a TCP stream bound to the physical Wi-Fi address.
 ///
-/// When the Wi-Fi address is known, a bind failure is fatal: falling back to an
-/// unbound socket would let a TUN/VPN interface capture the portal login.
+/// The request fails when the Wi-Fi address cannot be identified. An unbound
+/// socket could let a proxy, TUN, or VPN interface capture the portal login.
 pub fn create_bound_stream(
     wifi_ip: Option<Ipv4Addr>,
     remote_ip: Ipv4Addr,
@@ -113,16 +113,21 @@ pub fn create_bound_stream(
             return Err("Failed to create socket".into());
         }
 
-        if let Some(ip) = wifi_ip {
-            let local_addr = sockaddr_in(ip, 0);
-            if bind(sock, &local_addr, std::mem::size_of::<SockAddrIn>() as u32) != 0 {
-                close(sock);
-                return Err(format!(
-                    "Failed to bind to local Wi-Fi address {}; refusing to use another route",
-                    ip
-                )
-                .into());
-            }
+        let Some(ip) = wifi_ip else {
+            close(sock);
+            return Err(
+                "Could not determine the local Wi-Fi address; refusing to use a VPN or tunnel route"
+                    .into(),
+            );
+        };
+        let local_addr = sockaddr_in(ip, 0);
+        if bind(sock, &local_addr, std::mem::size_of::<SockAddrIn>() as u32) != 0 {
+            close(sock);
+            return Err(format!(
+                "Failed to bind to local Wi-Fi address {}; refusing to use another route",
+                ip
+            )
+            .into());
         }
 
         let target_addr = sockaddr_in(remote_ip, port.to_be());
@@ -367,6 +372,10 @@ pub fn prepare_readable_log_dir(dir: &Path) -> Result<(), String> {
     prepare_dir_with_mode(dir, 0o755)
 }
 
+/// Creates an app-owned directory and enforces its mode.
+///
+/// Callers must pass a directory they own (the app config/log/runtime
+/// subdirectory), never a shared system parent such as `/run` or `/var/run`.
 fn prepare_dir_with_mode(dir: &Path, mode: u32) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(metadata) => {

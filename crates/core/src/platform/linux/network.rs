@@ -83,6 +83,24 @@ fn wireless_interfaces() -> Vec<String> {
             }
         }
     }
+
+    // Interface names are not required to follow the usual wl*/wlan* forms;
+    // USB adapters and distribution specific naming can use another name.
+    // NetworkManager knows the device type, so use it when the name heuristic
+    // did not find the physical Wi-Fi interface.
+    if let Some(text) = run_tool("nmcli", &["-t", "-f", "DEVICE,TYPE", "device", "status"]) {
+        for line in text.lines() {
+            let Some((device, kind)) = line.split_once(':') else {
+                continue;
+            };
+            if kind == "wifi"
+                && !device.is_empty()
+                && !names.iter().any(|seen| seen == device)
+            {
+                names.push(device.to_string());
+            }
+        }
+    }
     names
 }
 
@@ -116,6 +134,24 @@ fn default_route_wireless_device() -> Option<String> {
     None
 }
 
+fn gateway_for_device(device: &str) -> Option<Ipv4Addr> {
+    let text = run_tool("ip", &["route", "show", "dev", device])?;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(gateway) = words
+            .iter()
+            .position(|&word| word == "via")
+            .and_then(|index| words.get(index + 1))
+        else {
+            continue;
+        };
+        if let Ok(gateway) = gateway.parse::<Ipv4Addr>() {
+            return Some(gateway);
+        }
+    }
+    None
+}
+
 pub fn get_wifi_local_ip() -> Option<Ipv4Addr> {
     // Prefer the Wi-Fi interface that the default route goes through, then any
     // other wireless interface with an address.
@@ -133,6 +169,12 @@ pub fn get_wifi_local_ip() -> Option<Ipv4Addr> {
 }
 
 pub fn get_default_gateway_url() -> String {
+    for device in wireless_interfaces() {
+        if let Some(gateway) = gateway_for_device(&device) {
+            return format!("http://{}", gateway);
+        }
+    }
+
     if let Some(text) = run_tool("ip", &["route", "show", "default"]) {
         for line in text.lines() {
             let words: Vec<&str> = line.split_whitespace().collect();

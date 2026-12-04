@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 const SERVICE_NAME: &str = "wifi-auto-login.service";
 const SERVICE_FILE: &str = "/etc/systemd/system/wifi-auto-login.service";
-const INSTALLED_BINARY: &str = "/usr/local/bin/wifi-auto-login";
+const SYSTEM_RUNTIME_DIR: &str = "/run/wifi-auto-login";
+const INSTALLED_BINARY: &str = "/usr/bin/wifi-auto-login";
 
 const USER_SERVICE_FILE: &str = ".config/systemd/user/wifi-auto-login.service";
 const USER_INSTALLED_BINARY: &str = ".local/bin/wifi-auto-login";
@@ -23,7 +24,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/wifi-auto-login --daemon
+ExecStart=/usr/bin/wifi-auto-login --daemon
 Restart=always
 RestartSec=10
 User=root
@@ -152,7 +153,9 @@ fn render_user_service(binary: &Path, override_home: Option<&Path>) -> String {
     };
     format!(
         "[Unit]\n\
-         Description=MikroTik Wi-Fi Hotspot Auto-Login (user)\n\n\
+         Description=MikroTik Wi-Fi Hotspot Auto-Login (user)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
          {env}ExecStart=\"{bin}\" --daemon\n\
@@ -167,7 +170,7 @@ fn render_user_service(binary: &Path, override_home: Option<&Path>) -> String {
 
 pub fn get_pid_path() -> PathBuf {
     if is_root() {
-        PathBuf::from("/run/wifi-auto-login.pid")
+        PathBuf::from(SYSTEM_RUNTIME_DIR).join("daemon.pid")
     } else if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         PathBuf::from(runtime_dir).join("wifi-auto-login.pid")
     } else {
@@ -195,6 +198,9 @@ pub fn write_pid_file() {
 
 pub fn remove_pid_file() {
     let _ = fs::remove_file(get_pid_path());
+    if is_root() {
+        let _ = fs::remove_dir(SYSTEM_RUNTIME_DIR);
+    }
 }
 
 /// Returns the PID from the PID file only when it still belongs to a running
@@ -263,12 +269,6 @@ fn user_claim_path_for_uid(uid: u32) -> PathBuf {
 }
 
 fn current_user_claim_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let dir = PathBuf::from(runtime_dir);
-        if dir.is_dir() {
-            return dir.join("wifi-auto-login.claim");
-        }
-    }
     user_claim_path_for_uid(effective_uid())
 }
 
@@ -359,7 +359,11 @@ fn start_system_daemon_service() -> Result<String, String> {
     let _ = fs::set_permissions(SERVICE_FILE, fs::Permissions::from_mode(0o644));
 
     systemctl_checked(&["daemon-reload"])?;
-    systemctl_checked(&["enable", "--now", SERVICE_NAME])?;
+    systemctl_checked(&["enable", SERVICE_NAME])?;
+    // `enable --now` does nothing to an already-running unit, so an upgrade
+    // would keep the old binary in memory. Restart always loads the newly
+    // installed executable.
+    systemctl_checked(&["restart", SERVICE_NAME])?;
     systemctl_checked(&["is-active", "--quiet", SERVICE_NAME])?;
 
     if let Ok(config) = crate::config::AppConfig::load() {
@@ -400,7 +404,10 @@ fn start_user_daemon_service() -> Result<String, String> {
     let _ = fs::set_permissions(&service_path, fs::Permissions::from_mode(0o644));
 
     systemctl_user_checked(&["daemon-reload"])?;
-    systemctl_user_checked(&["enable", "--now", SERVICE_NAME])?;
+    systemctl_user_checked(&["enable", SERVICE_NAME])?;
+    // Pick up the freshly installed binary even when the user unit was already
+    // active before this upgrade.
+    systemctl_user_checked(&["restart", SERVICE_NAME])?;
     systemctl_user_checked(&["is-active", "--quiet", SERVICE_NAME])?;
 
     Ok(

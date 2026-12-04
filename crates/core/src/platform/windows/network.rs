@@ -1,4 +1,8 @@
 //! netsh-based Wi-Fi discovery and physical-interface sockets.
+//!
+//! Portal requests use raw Winsock sockets and never consult WinINet or the
+//! system proxy settings. Binding to the Wi-Fi address also prevents a VPN
+//! adapter from becoming the route for the request.
 
 use super::system_cmd;
 use super::win32::{bind, closesocket, connect, socket, SockAddrIn, WSAStartup};
@@ -30,21 +34,26 @@ pub fn create_bound_stream(
             return Err("Failed to create socket".into());
         }
 
-        if let Some(ip) = wifi_ip {
-            let local_addr = SockAddrIn {
-                sin_family: 2,
-                sin_port: 0,
-                sin_addr: u32::from_ne_bytes(ip.octets()),
-                sin_zero: [0; 8],
-            };
-            if bind(sock, &local_addr, std::mem::size_of::<SockAddrIn>() as i32) != 0 {
-                closesocket(sock);
-                return Err(format!(
-                    "Failed to bind to local Wi-Fi address {}; refusing to use another route",
-                    ip
-                )
-                .into());
-            }
+        let Some(ip) = wifi_ip else {
+            closesocket(sock);
+            return Err(
+                "Could not determine the local Wi-Fi address; refusing to use a VPN or tunnel route"
+                    .into(),
+            );
+        };
+        let local_addr = SockAddrIn {
+            sin_family: 2,
+            sin_port: 0,
+            sin_addr: u32::from_ne_bytes(ip.octets()),
+            sin_zero: [0; 8],
+        };
+        if bind(sock, &local_addr, std::mem::size_of::<SockAddrIn>() as i32) != 0 {
+            closesocket(sock);
+            return Err(format!(
+                "Failed to bind to local Wi-Fi address {}; refusing to use another route",
+                ip
+            )
+            .into());
         }
 
         let target_addr = SockAddrIn {
