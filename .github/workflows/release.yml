@@ -176,6 +176,8 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          # Re-tagging a version must replace its release and stale assets.
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes || true
           gh release create "$TAG" release-assets/* \
             --repo "${{ github.repository }}" \
             --title "$TAG" \
