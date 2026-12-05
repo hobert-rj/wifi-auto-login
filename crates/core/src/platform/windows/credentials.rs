@@ -35,7 +35,7 @@ pub fn encrypt_credential(plain: &str) -> Result<String, String> {
             pbData: null_mut(),
         };
 
-        let flags = if super::is_elevated() {
+        let flags = if super::effective_system_scope() {
             CRYPTPROTECT_LOCAL_MACHINE
         } else {
             0
@@ -105,7 +105,7 @@ pub fn decrypt_credential(cipher_text: &str) -> Result<String, String> {
             pbData: null_mut(),
         };
 
-        let flags = if super::is_elevated() {
+        let flags = if super::effective_system_scope() {
             CRYPTPROTECT_LOCAL_MACHINE
         } else {
             0

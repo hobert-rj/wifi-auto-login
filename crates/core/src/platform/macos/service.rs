@@ -268,7 +268,7 @@ pub fn start_daemon_service() -> Result<String, String> {
     }
 }
 
-fn start_system_daemon_service() -> Result<String, String> {
+pub fn start_system_daemon_service() -> Result<String, String> {
     if tool_path("launchctl").is_none() {
         return Err("launchctl was not found at /bin/launchctl".to_string());
     }
@@ -306,7 +306,7 @@ fn start_system_daemon_service() -> Result<String, String> {
     Ok(format!("System LaunchDaemon '{}' installed and running.", LABEL))
 }
 
-fn start_user_daemon_service() -> Result<String, String> {
+pub fn start_user_daemon_service() -> Result<String, String> {
     if tool_path("launchctl").is_none() {
         return Err("launchctl was not found at /bin/launchctl".to_string());
     }
@@ -361,7 +361,7 @@ pub fn stop_daemon_service() -> Result<String, String> {
     }
 }
 
-fn stop_system_daemon_service() -> Result<String, String> {
+pub fn stop_system_daemon_service() -> Result<String, String> {
     if tool_path("launchctl").is_none() {
         return Err("launchctl was not found at /bin/launchctl".to_string());
     }
@@ -376,7 +376,7 @@ fn stop_system_daemon_service() -> Result<String, String> {
     Ok("System LaunchDaemon stopped and removed.".to_string())
 }
 
-fn stop_user_daemon_service() -> Result<String, String> {
+pub fn stop_user_daemon_service() -> Result<String, String> {
     if tool_path("launchctl").is_none() {
         return Err("launchctl was not found at /bin/launchctl".to_string());
     }

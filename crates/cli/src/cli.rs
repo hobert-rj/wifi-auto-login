@@ -25,9 +25,16 @@ pub fn run(args: &[String]) {
     }
 
     match args[1].as_str() {
-        "--daemon" => wifi_auto_login_core::daemon::run(),
+        "--daemon" => {
+            apply_daemon_scope_arg(args.get(2).map(String::as_str));
+            wifi_auto_login_core::daemon::run();
+        }
         "--daemon-start" => print_service_result(platform::start_daemon_service()),
         "--daemon-stop" => print_service_result(platform::stop_daemon_service()),
+        "--daemon-start-user" => print_service_result(platform::start_user_daemon_service()),
+        "--daemon-stop-user" => print_service_result(platform::stop_user_daemon_service()),
+        "--daemon-start-system" => print_service_result(platform::start_system_daemon_service()),
+        "--daemon-stop-system" => print_service_result(platform::stop_system_daemon_service()),
         "--scan" => print_scan(),
         "--auto-detect" => println!("{}", platform::get_default_gateway_url()),
         "--list-profiles" => print_profile_names(),
@@ -41,6 +48,7 @@ pub fn run(args: &[String]) {
         "--dump-log" => dump_log(),
         "--helper-out" => run_helper_captured(args),
         "--status" => print_status(),
+        "--diagnostics" => print_diagnostics(),
         "--test" => test_login(args.get(2).map(String::as_str)),
         "--tui" => crate::tui::run(),
         "--gui" => open_gui_or_tui(),
@@ -99,8 +107,12 @@ fn print_help() {
     );
     println!("                                     (password is read from stdin / prompted)");
     println!("  --daemon                           Run headless background watchdog service");
-    println!("  --daemon-start                     Install and start the background service");
-    println!("  --daemon-stop                      Stop and disable the background service");
+    println!("  --daemon-start                     Install and start background service (legacy)");
+    println!("  --daemon-start-user                Install and start personal (user) background service");
+    println!("  --daemon-start-system              Install and start system-wide background service");
+    println!("  --daemon-stop                      Stop and disable background service (legacy)");
+    println!("  --daemon-stop-user                 Stop and disable personal (user) background service");
+    println!("  --daemon-stop-system               Stop and disable system-wide background service");
     println!("  --status                           Display current connection and daemon status");
     println!("  --test [ssid]                      Perform immediate one-shot auto-login");
     println!("  --scan                             List all visible and saved Wi-Fi SSIDs");
@@ -127,6 +139,14 @@ fn print_help() {
     println!("Use --tui on systems without GUI support (servers, Windows 7/8, SSH).");
     println!("Passwords are read from stdin, never from the command line:");
     println!("  echo \"$PASSWORD\" | wifi-auto-login --save-profile Office alice");
+}
+
+fn apply_daemon_scope_arg(arg: Option<&str>) {
+    match arg {
+        Some("--user") | Some("user") => platform::force_user_scope(),
+        Some("--system") | Some("system") => {}
+        _ => {}
+    }
 }
 
 fn print_service_result(result: Result<String, String>) {
@@ -351,6 +371,10 @@ fn run_helper_captured(args: &[String]) {
             | "--merge-config"
             | "--daemon-start"
             | "--daemon-stop"
+            | "--daemon-start-user"
+            | "--daemon-stop-user"
+            | "--daemon-start-system"
+            | "--daemon-stop-system"
             | "--dump-log"
             | "--test"
     );
@@ -448,6 +472,23 @@ fn dump_log() {
             std::process::exit(1);
         }
     }
+}
+
+fn print_diagnostics() {
+    println!("version={}", env!("CARGO_PKG_VERSION"));
+    println!("platform={}", wifi_auto_login_core::platform::platform_name());
+    println!("elevated={}", wifi_auto_login_core::platform::is_elevated());
+    println!("effective_system_scope={}", wifi_auto_login_core::platform::effective_system_scope());
+    println!("config={}", wifi_auto_login_core::platform::get_config_path().display());
+    println!("log={}", wifi_auto_login_core::platform::get_log_path().display());
+    println!("system_log={}", wifi_auto_login_core::platform::get_system_log_path().display());
+    if let Some(meta) = wifi_auto_login_core::platform::get_system_metadata_path() {
+        println!("system_meta={}", meta.display());
+    }
+    println!("user_daemon_running={}", wifi_auto_login_core::platform::is_user_daemon_running());
+    println!("system_daemon_running={}", wifi_auto_login_core::platform::is_system_daemon_running());
+    println!("ssid={}", wifi_auto_login_core::platform::get_current_ssid().unwrap_or_default());
+    println!("gateway={}", wifi_auto_login_core::platform::get_default_gateway_url());
 }
 
 fn print_status() {

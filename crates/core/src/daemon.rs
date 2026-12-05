@@ -30,7 +30,7 @@ pub fn run() {
     let mut state = DaemonState::default();
 
     loop {
-        if !platform::is_elevated() && !platform::is_active_console_session() {
+        if !platform::effective_system_scope() && !platform::is_active_console_session() {
             platform::clear_user_ssid_claim();
             if !state.session_inactive {
                 log_message(
@@ -105,7 +105,7 @@ fn handle_connected(config: &AppConfig, current_ssid: &str, state: &mut DaemonSt
 }
 
 fn run_profile_with_claim(profile: &WifiProfile, interval_sec: u64, state: &mut DaemonState) {
-    if !platform::is_elevated() {
+    if !platform::effective_system_scope() {
         platform::claim_user_ssid(&profile.ssid);
     } else {
         let max_age = interval_sec.saturating_mul(3).max(45);

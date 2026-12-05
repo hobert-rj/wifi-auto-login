@@ -82,7 +82,7 @@ fn append_line(log_path: &Path, line: &str) {
     let Some(dir) = log_path.parent() else {
         return;
     };
-    let is_system_log = platform::is_elevated() && log_path == platform::get_system_log_path();
+    let is_system_log = platform::effective_system_scope() && log_path == platform::get_system_log_path();
     if !DIR_SECURED.load(Ordering::Relaxed) {
         let dir_result = if is_system_log {
             platform::prepare_readable_log_dir(dir)
@@ -153,7 +153,7 @@ fn rotate_if_needed(log_path: &Path) {
     let mut rendered = recent.join("\n");
     rendered.push('\n');
 
-    let is_system_log = platform::is_elevated() && log_path == platform::get_system_log_path();
+    let is_system_log = platform::effective_system_scope() && log_path == platform::get_system_log_path();
     let temp_path = log_path.with_file_name(format!(".hotspot.log.{}", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

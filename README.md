@@ -17,40 +17,40 @@ Grab the file for your system from the [Releases](../../releases) page:
 
 ### Ubuntu / Debian (`.deb`)
 
-- **Desktop (GUI + CLI + background service)**: download `wifi-auto-login-gui_<version>_amd64.deb` and double-click it, or install from a terminal:
-  ```bash
-  sudo apt install ./wifi-auto-login-gui_<version>_amd64.deb
-  ```
-  Launch **Wi-Fi Auto-Login** from your application menu or run `wifi-auto-login-gui`.
-- **Headless / server (CLI + TUI + background service, no GUI)**:
+- **Desktop (default, GUI + CLI + background service)**: download `wifi-auto-login_<version>_amd64.deb` and double-click it, or install from a terminal:
   ```bash
   sudo apt install ./wifi-auto-login_<version>_amd64.deb
+  ```
+  Launch **Wi-Fi Auto-Login** from your application menu or run `wifi-auto-login-gui`.
+- **Headless / server (CLI-only, TUI + background service, no GUI)**:
+  ```bash
+  sudo apt install ./wifi-auto-login-cli_<version>_amd64.deb
   ```
 
 ### Fedora / RHEL / openSUSE (`.rpm`)
 
-- **Desktop (GUI + CLI + background service)**:
+- **Desktop (default, GUI + CLI + background service)**:
   ```bash
   # Fedora / RHEL / Rocky / Alma
-  sudo dnf install ./wifi-auto-login-gui-<version>-1.x86_64.rpm
+  sudo dnf install ./wifi-auto-login-<version>-1.x86_64.rpm
 
   # openSUSE
-  sudo zypper install ./wifi-auto-login-gui-<version>-1.x86_64.rpm
+  sudo zypper install ./wifi-auto-login-<version>-1.x86_64.rpm
   ```
-- **Headless / server (CLI + TUI + background service, no GUI)**:
+- **Headless / server (CLI-only, TUI + background service, no GUI)**:
   ```bash
-  sudo dnf install ./wifi-auto-login-<version>-1.x86_64.rpm
+  sudo dnf install ./wifi-auto-login-cli-<version>-1.x86_64.rpm
   ```
 
 ### Arch Linux / Manjaro (`.pkg.tar.zst`)
 
-- **Desktop (GUI + CLI + background service)**:
-  ```bash
-  sudo pacman -U ./wifi-auto-login-gui-<version>-1-x86_64.pkg.tar.zst
-  ```
-- **Headless / server (CLI + TUI + background service, no GUI)**:
+- **Desktop (default, GUI + CLI + background service)**:
   ```bash
   sudo pacman -U ./wifi-auto-login-<version>-1-x86_64.pkg.tar.zst
+  ```
+- **Headless / server (CLI-only, TUI + background service, no GUI)**:
+  ```bash
+  sudo pacman -U ./wifi-auto-login-cli-<version>-1-x86_64.pkg.tar.zst
   ```
 
 ### Other Linux distributions (`.tar.gz`)
@@ -151,8 +151,10 @@ wifi-auto-login --list-profiles            List saved network profiles
 wifi-auto-login --save-profile <ssid> <user> [url]
 wifi-auto-login --delete-profile <ssid>
 wifi-auto-login --get-profile <ssid> [--show-password]
-wifi-auto-login --daemon-start             Install and start the background service
-wifi-auto-login --daemon-stop              Stop and remove the background service
+wifi-auto-login --daemon-start-user        Install and start personal background service
+wifi-auto-login --daemon-stop-user         Stop and remove personal background service
+wifi-auto-login --daemon-start-system      Install and start system-wide background service
+wifi-auto-login --daemon-stop-system       Stop and remove system-wide background service
 wifi-auto-login --help                     Show all options
 ```
 
@@ -222,9 +224,9 @@ WIFI_AUTO_LOGIN_CLI=$PWD/target/release/wifi-auto-login cargo run --manifest-pat
 
 ### Packaging & CI
 
-- **Debian/Ubuntu (`.deb`)**: `./packaging/linux/build-deb.sh` produces `wifi-auto-login_<ver>_<arch>.deb` (headless CLI/daemon/TUI only) and `wifi-auto-login-gui_<ver>_<arch>.deb` (self-contained Slint GUI + CLI/daemon/TUI + `.desktop` entry) in `dist/deb/`.
-- **Fedora/RHEL/openSUSE (`.rpm`)**: `./packaging/linux/build-rpm.sh` produces `wifi-auto-login-<ver>-1.<arch>.rpm` and `wifi-auto-login-gui-<ver>-1.<arch>.rpm` in `dist/rpm/`.
-- **Arch/Manjaro (`.pkg.tar.zst`)**: `./packaging/linux/build-arch.sh` produces `wifi-auto-login-<ver>-1-<arch>.pkg.tar.zst` and `wifi-auto-login-gui-<ver>-1-<arch>.pkg.tar.zst` in `dist/arch/`.
+- **Debian/Ubuntu (`.deb`)**: `./packaging/linux/build-deb.sh` produces `wifi-auto-login_<ver>_<arch>.deb` (default: GUI + CLI/daemon/TUI) and `wifi-auto-login-cli_<ver>_<arch>.deb` (CLI/TUI/daemon only, no GUI) in `dist/deb/`.
+- **Fedora/RHEL/openSUSE (`.rpm`)**: `./packaging/linux/build-rpm.sh` produces `wifi-auto-login-<ver>-1.<arch>.rpm` (default: GUI + CLI/daemon/TUI) and `wifi-auto-login-cli-<ver>-1.<arch>.rpm` (CLI-only) in `dist/rpm/`.
+- **Arch/Manjaro (`.pkg.tar.zst`)**: `./packaging/linux/build-arch.sh` produces `wifi-auto-login-<ver>-1-<arch>.pkg.tar.zst` (default: GUI + CLI/daemon/TUI) and `wifi-auto-login-cli-<ver>-1-<arch>.pkg.tar.zst` (CLI-only) in `dist/arch/`.
 - **Windows installer**: `packaging/windows/wifi-auto-login.iss` (Inno Setup for Windows 10/11 x64).
 - **Legacy Windows 7/8**: `./legacy/build-windows.sh` (Rust 1.77.2, `mingw-w64`, static CRT).
 - **GitHub Actions**:

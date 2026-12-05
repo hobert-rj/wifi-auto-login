@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -71,8 +71,8 @@ struct GuiState {
 impl GuiState {
     fn new() -> Self {
         let can_system = platform::can_manage_system_scope();
-        let elevated = platform::is_elevated();
-        let (user_config, system_config, last_system_meta, load_error) = if elevated {
+        let system_scope = platform::effective_system_scope();
+        let (user_config, system_config, last_system_meta, load_error) = if system_scope {
             match AppConfig::load() {
                 Ok(sys) => (AppConfig::default(), Some(sys), None, None),
                 Err(error) => (AppConfig::default(), None, None, Some(error)),
@@ -98,7 +98,7 @@ impl GuiState {
             system_config,
             last_system_meta,
             rows: Vec::new(),
-            selected_scope: if elevated { Scope::System } else { Scope::User },
+            selected_scope: if system_scope { Scope::System } else { Scope::User },
             selected_key: None,
             selected_ssid: None,
             editing_existing: false,
@@ -135,11 +135,17 @@ struct Edit {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // On Windows with UAC disabled, admin sessions are token-elevated. The GUI
+    // must still behave as a user-facing app (user config/log paths, personal
+    // daemon scope) unless it explicitly invokes system helpers.
+    #[cfg(windows)]
+    platform::force_user_scope();
+
     let ui = AppWindow::new()?;
     let state = Arc::new(Mutex::new(GuiState::new()));
 
     {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
         ui.set_can_system_scope(state.can_system_scope);
         let load_error = state.load_error.take();
         refresh_platform_state(&ui, &mut state);
@@ -156,6 +162,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.run()
 }
+
+static PENDING_BUSY_CLEAR: AtomicBool = AtomicBool::new(false);
 
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 const LOG_TAIL_LINES: usize = 200;
@@ -176,12 +184,15 @@ fn start_background_refresh_timer(
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if PENDING_BUSY_CLEAR.swap(false, Ordering::Relaxed) {
+                set_busy(&ui, false);
+            }
             if ui.get_busy() {
                 return;
             }
             refresh_logs_into_ui(&ui);
-            let mut state = state.lock().unwrap();
-            if state.can_system_scope && !platform::is_elevated() {
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.can_system_scope && !platform::effective_system_scope() {
                 let meta = AppConfig::read_system_metadata_dump();
                 if meta != state.last_system_meta {
                     if let Some(ref dump) = meta {
@@ -374,7 +385,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 set_busy(&ui, false);
                 match result {
                     Ok((next_user, next_system, saved_scope, msg)) => {
-                        let mut state = state.lock().unwrap();
+                        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
                         state.user_config = next_user;
                         if let Some(sys) = next_system {
                             state.last_system_meta = sys.render_redacted_dump().ok();
@@ -444,7 +455,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 set_busy(&ui, false);
                 match result {
                     Ok(msg) => {
-                        let mut state = state.lock().unwrap();
+                        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
                         match scope {
                             Scope::User => state.user_config = next_cfg,
                             Scope::System => state.system_config = Some(next_cfg),
@@ -591,7 +602,7 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 set_busy(&ui, false);
                 match result {
                     Ok((u, s)) => {
-                        let mut state = state.lock().unwrap();
+                        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
                         state.user_config = u;
                         if let Some(sys) = s {
                             state.system_config = Some(sys);
@@ -631,11 +642,8 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 platform::is_system_daemon_running(),
             )
         };
-        let stopping = if can_system {
-            user_running || system_running
-        } else {
-            user_running
-        };
+        let stopping =
+            daemon_action_is_stop(can_system, need_user, need_system, user_running, system_running);
 
         set_busy(&ui, true);
         show_alert(
@@ -659,17 +667,22 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 system_running,
             );
             let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak.upgrade() else {
-                    return;
-                };
-                set_busy(&ui, false);
-                let mut state = state.lock().unwrap();
-                refresh_platform_state(&ui, &mut state);
-                refresh_rows(&ui, &mut state);
-                match result {
-                    Ok(message) => show_alert(&ui, AlertKind::Success, message.trim()),
-                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Some(ui) = weak.upgrade() else {
+                        return;
+                    };
+                    set_busy(&ui, false);
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(p) => p.into_inner(),
+                    };
+                    refresh_platform_state(&ui, &mut state);
+                    refresh_rows(&ui, &mut state);
+                    match result {
+                        Ok(message) => show_alert(&ui, AlertKind::Success, message.trim()),
+                        Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                    }
+                }));
             });
         });
     });
@@ -740,20 +753,28 @@ fn orchestrate_daemon(
     if stopping {
         let mut messages = Vec::new();
         if user_running {
-            messages.push(run_cli(&["--daemon-stop"])?);
+            messages.push(run_cli(&["--daemon-stop-user"])?);
         }
         if can_system && system_running {
-            messages.push(run_helper(&["--daemon-stop"])?);
+            messages.push(run_helper(&["--daemon-stop-system"])?);
+        }
+        if messages.is_empty() {
+            // Legacy fallback: try both scopes.
+            if platform::is_elevated() {
+                messages.push(run_helper(&["--daemon-stop"])?);
+            } else {
+                messages.push(run_cli(&["--daemon-stop"])?);
+            }
         }
         return Ok(messages.join(" "));
     }
 
     let mut messages = Vec::new();
     if need_user && !user_running {
-        messages.push(run_cli(&["--daemon-start"])?);
+        messages.push(run_cli(&["--daemon-start-user"])?);
     }
     if can_system && need_system && !system_running {
-        messages.push(run_helper(&["--daemon-start"])?);
+        messages.push(run_helper(&["--daemon-start-system"])?);
     }
     if messages.is_empty() {
         Ok("Background service is already running.".to_string())
@@ -862,39 +883,98 @@ fn refresh_platform_state(ui: &AppWindow, state: &mut GuiState) {
     refresh_daemon_badges(ui, state);
 }
 
+fn daemon_action_is_stop(
+    can_system: bool,
+    need_user: bool,
+    need_system: bool,
+    user_running: bool,
+    system_running: bool,
+) -> bool {
+    let want_user = need_user;
+    let want_system = can_system && need_system;
+    let missing = (want_user && !user_running) || (want_system && !system_running);
+    let running_any = user_running || (can_system && system_running);
+    !missing && running_any
+}
+
 fn refresh_daemon_badges(ui: &AppWindow, state: &GuiState) {
     let user_running = platform::is_user_daemon_running();
     let system_running = platform::is_system_daemon_running();
     ui.set_daemon_running(user_running || system_running);
-    ui.set_service_button_running(if state.can_system_scope {
-        user_running || system_running
-    } else {
-        user_running
-    });
 
+    let has_user_enabled = state.user_config.profiles.values().any(|p| p.enabled);
+    let has_sys_enabled = state.can_system_scope
+        && state
+            .system_config
+            .as_ref()
+            .map(|c| c.profiles.values().any(|p| p.enabled))
+            .unwrap_or(false);
+    let has_any_enabled = has_user_enabled || has_sys_enabled;
+    let need_user = has_user_enabled || !has_sys_enabled;
+    let need_system = has_sys_enabled;
+    let stopping = daemon_action_is_stop(
+        state.can_system_scope,
+        need_user,
+        need_system,
+        user_running,
+        system_running,
+    );
+    ui.set_service_action_stop(stopping);
+
+    let want_user = need_user;
+    let want_system = state.can_system_scope && need_system;
+    let missing_user = want_user && !user_running;
+    let missing_system = want_system && !system_running;
+    let label = if stopping {
+        if user_running && system_running {
+            "Stop background services".to_string()
+        } else if system_running {
+            "Stop system service".to_string()
+        } else {
+            "Stop personal service".to_string()
+        }
+    } else if !has_any_enabled {
+        "Start personal service".to_string()
+    } else if missing_user && missing_system {
+        "Start background services".to_string()
+    } else if missing_system {
+        "Start system service".to_string()
+    } else {
+        "Start personal service".to_string()
+    };
+    ui.set_service_button_label(label.into());
+
+    let personal = if user_running { "running" } else { "not running" };
+    let system = if system_running { "running" } else { "not running" };
     let (badge, detail) = match (user_running, system_running) {
         (true, true) => (
-            "Service running · Personal + System",
-            "Your personal service and the system-wide service are active.",
+            "Personal + system services running".to_string(),
+            format!("Personal: {personal} · System: {system}."),
         ),
         (true, false) => (
-            "Service running · Personal",
-            "Active while your desktop session is in the foreground.",
+            "Personal service running".to_string(),
+            if state.can_system_scope {
+                format!("Personal: {personal} · System: {system}.")
+            } else {
+                "Active while your desktop session is logged in.".to_string()
+            },
         ),
         (false, true) => (
-            "Service running · System",
+            "System service running".to_string(),
             if state.can_system_scope {
-                "System-wide service is active for all users."
+                format!("Personal: {personal} · System: {system}.")
             } else {
-                "System-wide service is active. Start your personal service to run personal profiles."
+                "System service is active. Personal service is not running.".to_string()
             },
         ),
         (false, false) => (
-            "Service stopped",
-            if state.can_system_scope {
-                "Start the background service to auto-login enabled profiles."
+            "No background service running".to_string(),
+            if !has_any_enabled {
+                "Enable a profile, then start the background service.".to_string()
+            } else if state.can_system_scope {
+                format!("Personal: {personal} · System: {system}.")
             } else {
-                "Start the background service to auto-login your personal profiles."
+                "Start the background service to auto-login your personal profiles.".to_string()
             },
         ),
     };
@@ -1393,7 +1473,7 @@ fn spawn_scan(ui: &AppWindow, state: Arc<Mutex<GuiState>>, announce_status: bool
             if announce_status {
                 set_busy(&ui, false);
             }
-            let mut state = state.lock().unwrap();
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
             state.current_ssid = current;
             ui.set_current_ssid(state.current_ssid.clone().unwrap_or_default().into());
             state.scanned = dedupe_ssids(ssids);
