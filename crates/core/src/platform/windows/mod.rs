@@ -15,7 +15,8 @@ pub use network::{
 };
 pub use service::{
     is_daemon_running, is_system_daemon_running, is_user_daemon_running, start_daemon_service,
-    stop_daemon_service,
+    start_system_daemon_service, start_user_daemon_service, stop_daemon_service,
+    stop_system_daemon_service, stop_user_daemon_service,
 };
 
 pub fn is_elevated() -> bool {
@@ -31,7 +32,7 @@ pub fn is_active_console_session() -> bool {
 }
 
 pub fn claim_user_ssid(ssid: &str) {
-    if !is_elevated() {
+    if !effective_system_scope() {
         let dir = user_data_dir();
         if fs::create_dir_all(&dir).is_ok() {
             crate::util::write_ssid_claim(&dir.join("active.claim"), ssid);
@@ -40,7 +41,7 @@ pub fn claim_user_ssid(ssid: &str) {
 }
 
 pub fn clear_user_ssid_claim() {
-    if !is_elevated() {
+    if !effective_system_scope() {
         let _ = fs::remove_file(user_data_dir().join("active.claim"));
     }
 }
@@ -73,6 +74,19 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static CONSOLE_INPUT_MODE: AtomicU32 = AtomicU32::new(0);
 static CONSOLE_ECHO_DISABLED: AtomicBool = AtomicBool::new(false);
+/// When set, the current process acts as the *user-scope* daemon even if its
+/// token is elevated (UAC disabled on an admin account). This decouples
+/// "personal vs system service" from "process is elevated".
+static FORCE_USER_SCOPE: AtomicBool = AtomicBool::new(false);
+
+/// Forces user-scope behavior for this process (config/log/heartbeat paths).
+pub fn force_user_scope() {
+    FORCE_USER_SCOPE.store(true, Ordering::Relaxed);
+}
+
+pub fn effective_system_scope() -> bool {
+    is_elevated() && !FORCE_USER_SCOPE.load(Ordering::Relaxed)
+}
 
 pub(super) fn user_data_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
@@ -88,7 +102,7 @@ pub(super) fn user_data_dir() -> PathBuf {
 }
 
 pub fn get_config_path() -> PathBuf {
-    if is_elevated() {
+    if effective_system_scope() {
         PathBuf::from(r"C:\ProgramData\HotspotLogin\config.ini")
     } else {
         user_data_dir().join("config.ini")
@@ -96,7 +110,7 @@ pub fn get_config_path() -> PathBuf {
 }
 
 pub fn get_log_path() -> PathBuf {
-    if is_elevated() {
+    if effective_system_scope() {
         get_system_log_path()
     } else {
         user_data_dir().join("hotspot.log")
@@ -197,7 +211,7 @@ pub fn prepare_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir)
         .map_err(|error| format!("cannot create {}: {}", dir.display(), error))?;
 
-    if !is_elevated() {
+    if !effective_system_scope() {
         return Ok(());
     }
 
@@ -298,7 +312,7 @@ pub(super) fn remove_heartbeat(path: &Path) {
 /// Status checks can then work from a non-elevated GUI, which cannot reliably
 /// open or inspect a process running as `NT AUTHORITY\SYSTEM`.
 pub fn write_pid_file() {
-    let system = is_elevated();
+    let system = effective_system_scope();
     let path = if system {
         system_heartbeat_path()
     } else {
@@ -323,7 +337,7 @@ pub fn write_pid_file() {
 
 /// Restricts an existing system file to SYSTEM and Administrators.
 pub fn restrict_file_permissions(path: &Path) -> Result<(), String> {
-    if !is_elevated() {
+    if !effective_system_scope() {
         return Ok(());
     }
     let path_string = path.to_string_lossy().to_string();

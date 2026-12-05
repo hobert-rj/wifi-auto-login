@@ -55,12 +55,12 @@ fn service_name() -> &'static str {
     if cfg!(windows) {
         "Windows boot task"
     } else if cfg!(target_os = "macos") {
-        if platform::is_elevated() {
+        if platform::effective_system_scope() {
             "launchd (system)"
         } else {
             "launchd (user)"
         }
-    } else if platform::is_elevated() {
+    } else if platform::effective_system_scope() {
         "systemd (system)"
     } else {
         "systemd (user)"
@@ -73,7 +73,7 @@ fn service_name() -> &'static str {
 fn daemon_active_for_scope() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if platform::is_elevated() {
+        if platform::effective_system_scope() {
             platform::is_system_daemon_running()
         } else {
             platform::is_user_daemon_running()

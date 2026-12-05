@@ -20,7 +20,8 @@ pub use network::{
 pub use service::{
     active_user_claimed_ssid, claim_user_ssid, clear_user_ssid_claim, is_active_console_session,
     is_daemon_running, is_system_daemon_running, is_user_daemon_running, start_daemon_service,
-    stop_daemon_service, write_pid_file,
+    start_system_daemon_service, start_user_daemon_service, stop_daemon_service,
+    stop_system_daemon_service, stop_user_daemon_service, write_pid_file,
 };
 pub use unix::{
     create_bound_stream, now_string, prepare_private_dir, prepare_readable_log_dir, read_password,
@@ -108,3 +109,9 @@ pub fn prepare_admin_metadata_dir(dir: &std::path::Path) -> Result<(), String> {
 pub fn restrict_admin_metadata_permissions(path: &std::path::Path) -> Result<(), String> {
     unix::restrict_admin_metadata_permissions(path, &["admin"])
 }
+
+/// No-op on this platform; Windows uses this to decouple scope from elevation.
+pub fn force_user_scope() {}
+
+/// Whether this process should act as the system-scope daemon/app.
+pub fn effective_system_scope() -> bool { is_elevated() }

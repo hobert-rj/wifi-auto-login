@@ -3,7 +3,7 @@
 
 #define MyAppName "Wi-Fi Auto-Login"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.3"
+  #define MyAppVersion "1.0.4"
 #endif
 #define MyAppExeName "wifi-auto-login-gui.exe"
 #define MyCliExeName "wifi-auto-login.exe"
@@ -49,8 +49,12 @@ Name: "{group}\{#MyAppName} (Terminal UI)"; Filename: "{app}\{#MyCliExeName}"; P
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\{#MyAppExeName}"
 
 [Run]
-Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-start"; Flags: nowait runhidden runasoriginaluser; Check: UserDaemonWasConfigured
+Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-start-user"; Flags: nowait runhidden runasoriginaluser; Check: UserDaemonWasConfigured
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-stop-system"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopSystemDaemon"
+Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-stop-user"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "StopUserDaemon"
 
 [Code]
 var

@@ -55,9 +55,6 @@ pub fn is_system_daemon_running() -> bool {
 }
 
 pub fn is_user_daemon_running() -> bool {
-    if is_admin() {
-        return false;
-    }
     if user_heartbeat_is_fresh() {
         return true;
     }
@@ -88,7 +85,7 @@ pub fn start_daemon_service() -> Result<String, String> {
     }
 }
 
-fn start_system_daemon_service() -> Result<String, String> {
+pub fn start_system_daemon_service() -> Result<String, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     let allowed = system_allowed_paths();
     kill_other_daemon_instances(current_pid, &allowed);
@@ -146,9 +143,43 @@ fn start_system_daemon_service() -> Result<String, String> {
     )
 }
 
+fn decode_command_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // UTF-16LE BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // UTF-16BE BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // Heuristic: NUL-interleaved output (UTF-16LE without BOM), common for
+    // some Windows tools when redirected.
+    let nul_count = bytes.iter().filter(|&&b| b == 0).count();
+    if nul_count > bytes.len() / 4 && bytes.len() >= 4 {
+        let start = if bytes.len() % 2 == 1 { 1 } else { 0 };
+        let units: Vec<u16> = bytes[start..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn command_error(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = decode_command_output(&output.stderr);
+    let stdout = decode_command_output(&output.stdout);
     let text = if stderr.trim().is_empty() {
         stdout
     } else {
@@ -228,7 +259,7 @@ fn system_task_xml() -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{command}</Command>
-      <Arguments>--daemon</Arguments>
+      <Arguments>--daemon --system</Arguments>
       <WorkingDirectory>{working_dir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -291,8 +322,8 @@ fn log_task_diagnostics() {
     else {
         return;
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = decode_command_output(&output.stdout);
+    let stderr = decode_command_output(&output.stderr);
     crate::logging::log_message(
         &format!("Task Scheduler state for '{}':", SYSTEM_TASK_NAME),
         "ERROR",
@@ -305,7 +336,7 @@ fn log_task_diagnostics() {
     }
 }
 
-fn start_user_daemon_service() -> Result<String, String> {
+pub fn start_user_daemon_service() -> Result<String, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     let allowed = user_allowed_paths();
     kill_other_daemon_instances(current_pid, &allowed);
@@ -317,14 +348,17 @@ fn start_user_daemon_service() -> Result<String, String> {
     let exe_path = std::env::current_exe().map_err(|error| error.to_string())?;
     let installed_path = user_installed_exe();
     if let Some(dir) = installed_path.parent() {
-        prepare_private_dir(dir)?;
+        // User-scope install dir: do not apply system ACLs (on UAC-off elevated
+        // sessions this process is elevated but we are managing the user daemon).
+        fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {}", dir.display(), error))?;
     }
     if !is_same_windows_path(&exe_path, &installed_path) {
         fs::copy(&exe_path, &installed_path)
             .map_err(|error| format!("cannot install {}: {}", installed_path.display(), error))?;
     }
 
-    let run_value = format!(r#""{}" --daemon"#, installed_path.display());
+    let run_value = format!(r#""{}" --daemon --user"#, installed_path.display());
     let reg_add = system_cmd("reg")
         .args([
             "add",
@@ -342,12 +376,13 @@ fn start_user_daemon_service() -> Result<String, String> {
     if !reg_add.status.success() {
         return Err(format!(
             "failed to register logon autostart: {}",
-            String::from_utf8_lossy(&reg_add.stderr).trim()
+            command_error(&reg_add)
         ));
     }
 
     Command::new(&installed_path)
         .arg("--daemon")
+        .arg("--user")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -373,7 +408,7 @@ pub fn stop_daemon_service() -> Result<String, String> {
     }
 }
 
-fn stop_system_daemon_service() -> Result<String, String> {
+pub fn stop_system_daemon_service() -> Result<String, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     kill_other_daemon_instances(current_pid, &system_allowed_paths());
     delete_scheduled_task(SYSTEM_TASK_NAME)?;
@@ -381,7 +416,7 @@ fn stop_system_daemon_service() -> Result<String, String> {
     Ok("System service stopped and boot task deleted.".to_string())
 }
 
-fn stop_user_daemon_service() -> Result<String, String> {
+pub fn stop_user_daemon_service() -> Result<String, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     kill_other_daemon_instances(current_pid, &user_allowed_paths());
     let _ = system_cmd("reg")
@@ -409,7 +444,7 @@ fn delete_scheduled_task(task_name: &str) -> Result<(), String> {
         if !delete.status.success() {
             return Err(format!(
                 "schtasks /Delete failed: {}",
-                String::from_utf8_lossy(&delete.stderr).trim()
+                command_error(&delete)
             ));
         }
     }

@@ -183,7 +183,7 @@ impl AppConfig {
         self.validate()?;
         let rendered = self.render()?;
         write_atomic(path, rendered.as_bytes())?;
-        if platform::is_elevated() && path == platform::get_config_path().as_path() {
+        if platform::effective_system_scope() && path == platform::get_config_path().as_path() {
             self.sync_system_metadata();
         }
         Ok(())
@@ -192,7 +192,7 @@ impl AppConfig {
     /// Publishes a password-free redacted profile list for sudo/admin GUIs so
     /// system profiles appear at launch without prompting for authentication.
     pub fn sync_system_metadata(&self) {
-        if !platform::is_elevated() {
+        if !platform::effective_system_scope() {
             return;
         }
         let Some(meta_path) = platform::get_system_metadata_path() else {

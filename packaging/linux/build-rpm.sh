@@ -52,55 +52,19 @@ cat > "$TOPDIR/SPECS/wifi-auto-login.spec" <<EOF
 Name:           wifi-auto-login
 Version:        $VERSION
 Release:        1
-Summary:        Captive-portal Wi-Fi auto-login CLI, TUI, and daemon
-License:        MIT
-AutoReqProv:    no
-Requires:       (iproute or iproute2)
-Recommends:     NetworkManager, systemd
-Conflicts:      wifi-auto-login-gui
-
-%description
-Keeps MikroTik-style Wi-Fi captive portals authenticated using sockets
-bound directly to the physical Wi-Fi interface so VPN/TUN interfaces do
-not intercept portal traffic.
-
-%prep
-
-%build
-
-%install
-rm -rf %{buildroot}
-install -D -m 0755 %{_sourcedir}/wifi-auto-login %{buildroot}/usr/bin/wifi-auto-login
-
-%post
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload >/dev/null 2>&1 || :
-    systemctl try-restart wifi-auto-login.service >/dev/null 2>&1 || :
-fi
-
-%files
-%attr(0755, root, root) /usr/bin/wifi-auto-login
-EOF
-
-cat > "$TOPDIR/SPECS/wifi-auto-login-gui.spec" <<EOF
-%global debug_package %{nil}
-%global _build_id_links none
-
-Name:           wifi-auto-login-gui
-Version:        $VERSION
-Release:        1
-Summary:        Graphical interface and CLI/daemon for Wi-Fi Auto-Login
+Summary:        Wi-Fi captive-portal auto-login (GUI + CLI/TUI/daemon)
 License:        MIT
 AutoReqProv:    no
 Requires:       (iproute or iproute2)
 Recommends:     NetworkManager, systemd, polkit, fontconfig
-Provides:       wifi-auto-login = $VERSION-1
-Conflicts:      wifi-auto-login
+Provides:       wifi-auto-login-gui = $VERSION-1
+Obsoletes:      wifi-auto-login-gui < $VERSION-1
+Conflicts:      wifi-auto-login-cli
 
 %description
-Unprivileged Slint software-rendered GUI for managing Wi-Fi captive-portal
-profiles and user/system background daemons, bundled with the wifi-auto-login
-CLI, TUI, and daemon binary.
+Default package. Unprivileged Slint software-rendered GUI for managing
+Wi-Fi captive-portal profiles and user/system background daemons, bundled
+with the wifi-auto-login CLI, TUI, and daemon binary.
 
 %prep
 
@@ -124,8 +88,45 @@ fi
 %attr(0644, root, root) /usr/share/applications/wifi-auto-login.desktop
 EOF
 
+cat > "$TOPDIR/SPECS/wifi-auto-login-cli.spec" <<EOF
+%global debug_package %{nil}
+%global _build_id_links none
+
+Name:           wifi-auto-login-cli
+Version:        $VERSION
+Release:        1
+Summary:        Captive-portal Wi-Fi auto-login CLI, TUI, and daemon (CLI-only)
+License:        MIT
+AutoReqProv:    no
+Requires:       (iproute or iproute2)
+Recommends:     NetworkManager, systemd
+Conflicts:      wifi-auto-login
+
+%description
+CLI/TUI/daemon-only package (no GUI). Keeps MikroTik-style Wi-Fi captive
+portals authenticated using sockets bound directly to the physical Wi-Fi
+interface so VPN/TUN interfaces do not intercept portal traffic.
+
+%prep
+
+%build
+
+%install
+rm -rf %{buildroot}
+install -D -m 0755 %{_sourcedir}/wifi-auto-login %{buildroot}/usr/bin/wifi-auto-login
+
+%post
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    systemctl try-restart wifi-auto-login.service >/dev/null 2>&1 || :
+fi
+
+%files
+%attr(0755, root, root) /usr/bin/wifi-auto-login
+EOF
+
 rpmbuild --define "_topdir $TOPDIR" --target "$ARCH" -bb "$TOPDIR/SPECS/wifi-auto-login.spec"
-rpmbuild --define "_topdir $TOPDIR" --target "$ARCH" -bb "$TOPDIR/SPECS/wifi-auto-login-gui.spec"
+rpmbuild --define "_topdir $TOPDIR" --target "$ARCH" -bb "$TOPDIR/SPECS/wifi-auto-login-cli.spec"
 
 cp "$TOPDIR/RPMS/$ARCH/"*.rpm "$OUT_DIR/"
 ls -lh "$OUT_DIR"
