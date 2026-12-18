@@ -143,6 +143,9 @@ pub fn start_system_daemon_service() -> Result<String, String> {
     )
 }
 
+// chunks_exact stays: as_chunks needs a newer Rust than the 1.77.2 legacy
+// Windows 7/8 toolchain this crate still builds with.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_command_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
