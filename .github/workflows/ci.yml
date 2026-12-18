@@ -31,6 +31,41 @@ jobs:
       - name: Check Windows target
         run: cargo check --workspace --target x86_64-pc-windows-gnu
 
+  # Real Windows runner: the cross-check above never compiles Windows tests,
+  # never builds the GUI for Windows, and never compiles the installer, which
+  # is how a broken .iss flag reached a release tag.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test workspace on Windows
+        run: cargo test --workspace
+      - name: Clippy workspace on Windows
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test GUI crate on Windows
+        run: cargo test --manifest-path crates/gui/Cargo.toml
+      - name: Build Windows x64 CLI and GUI
+        shell: pwsh
+        run: |
+          cargo build --release
+          cargo build --release --manifest-path crates/gui/Cargo.toml
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) { throw "workspace version not found in Cargo.toml" }
+          $appVersion = $versionLine.Matches[0].Groups[1].Value
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) was not found on the runner." }
+          & $iscc "/DMyAppVersion=$appVersion" /DCliBin=..\..\target\release\wifi-auto-login.exe /DGuiBin=..\..\crates\gui\target\release\wifi-auto-login-gui.exe packaging\windows\wifi-auto-login.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
   legacy-windows:
     runs-on: ubuntu-latest
     steps:

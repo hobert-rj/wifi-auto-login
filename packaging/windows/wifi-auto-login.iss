@@ -53,8 +53,10 @@ Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-start-user"; Flags: now
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+; runasoriginaluser is only valid in [Run]; ISCC rejects it here and the
+; whole Release build fails. These entries run elevated.
 Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-stop-system"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopSystemDaemon"
-Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-stop-user"; Flags: runhidden waituntilterminated runasoriginaluser skipifdoesntexist; RunOnceId: "StopUserDaemon"
+Filename: "{app}\{#MyCliExeName}"; Parameters: "--daemon-stop-user"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopUserDaemon"
 
 [Code]
 var

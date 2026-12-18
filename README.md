@@ -9,6 +9,11 @@ VPN is connected.
 - **VPN-safe**: Portal requests bind directly to your physical Wi-Fi interface so VPN/TUN connections don't capture the login.
 - **Multi-user & headless friendly**: Works as a desktop app (GUI), an interactive terminal wizard (`--tui` over SSH or on servers), or a one-command CLI.
 
+> **Platform status:** Linux and Windows are tested. **macOS is not tested
+> yet** — builds are published and ready to grab, but expect rough edges.
+> Testing reports, fixes, and contributions for macOS (and any other
+> platform) are very welcome.
+
 ---
 
 ## Download & Install
@@ -87,7 +92,11 @@ wifi-auto-login-x86_64-pc-windows-gnu.exe --tui
 
 Run as your normal user for **Personal** profiles, or from an Administrator Command Prompt for **System-wide** profiles.
 
-### macOS (Apple Silicon & Intel)
+### macOS (Apple Silicon & Intel) — untested yet
+
+> macOS builds are ready to grab and try, but they have not been tested on
+> real hardware yet. If you try one, please report what works and what
+> doesn't — contributions are welcome.
 
 - **Desktop App (recommended)**: download `wifi-auto-login-macos-arm64.dmg` (Apple Silicon) or `wifi-auto-login-macos-x86_64.dmg` (Intel), drag **Wi-Fi Auto-Login.app** to **Applications**, and open it.
 - **CLI / Terminal tarball**: download `wifi-auto-login-macos-arm64.tar.gz` or `wifi-auto-login-macos-x86_64.tar.gz` and extract both binaries into the same folder.
@@ -191,12 +200,12 @@ Config directories are private (`0700`, or `SYSTEM`/Administrators ACL on Window
 
 | Platform | GUI | TUI / daemon | Notes |
 |---|---|---|---|
-| Linux x64 (X11/Wayland) | Yes (Slint) | Yes | `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` |
+| Linux x64 (X11/Wayland) | Yes (Slint) | Yes | Tested; `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` |
 | Linux headless / server | No | Yes | Use `--tui` or CLI |
-| Windows 10/11 x64 | Yes (Slint) | Yes | Installer `.exe` and `.zip` |
+| Windows 10/11 x64 | Yes (Slint) | Yes | Tested; installer `.exe` and `.zip` |
 | Windows 7/8/8.1 x86/x64 | No | Yes | Legacy TUI build via `legacy/build-windows.sh` |
 | Windows XP | No | No | Out of scope |
-| macOS 11+ (Apple Silicon / Intel) | Yes (Slint) | Yes (`launchd`) | `.dmg` app bundle and `.tar.gz`; hardware validation pending |
+| macOS 11+ (Apple Silicon / Intel) | Yes (Slint) | Yes (`launchd`) | **Untested yet** — builds ready to grab, contributions welcome; `.dmg` app bundle and `.tar.gz` |
 
 ---
 

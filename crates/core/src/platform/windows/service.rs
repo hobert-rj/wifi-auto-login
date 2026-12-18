@@ -461,7 +461,7 @@ mod tests {
         assert!(xml.contains(
             r"<Command>C:\Program Files\WiFi Auto Login\wifi-auto-login.exe</Command>"
         ));
-        assert!(xml.contains("<Arguments>--daemon</Arguments>"));
+        assert!(xml.contains("<Arguments>--daemon --system</Arguments>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
