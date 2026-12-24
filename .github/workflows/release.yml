@@ -26,8 +26,44 @@ jobs:
       - name: Clippy GUI crate
         run: cargo clippy --manifest-path crates/gui/Cargo.toml --all-targets -- -D warnings
 
-  linux-x86_64:
+  # Creates the (initially empty) release for the tag. Platform jobs then
+  # upload their own assets as soon as they succeed, so a scarce runner
+  # (macOS) cannot block Linux/Windows assets. Re-running failed jobs later
+  # uploads the missing platform into the same release.
+  create-release:
     needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create release if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            if [[ "${{ github.run_attempt }}" == "1" ]]; then
+              # Fresh run for an existing tag (re-tag): replace the release
+              # so stale versioned assets do not linger. Reruns (attempt > 1)
+              # keep it, so already-uploaded platform assets survive.
+              gh release delete "$TAG" --repo "${{ github.repository }}" --yes
+            else
+              echo "Release $TAG already exists; keeping uploaded assets."
+              exit 0
+            fi
+          fi
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --generate-notes \
+            $PRERELEASE_FLAG
+
+  linux-x86_64:
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -57,9 +93,19 @@ jobs:
         with:
           name: release-linux-x86_64
           path: dist/release/*
+      - name: Upload Linux assets to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist/release
+          sha256sum * > SHA256SUMS-linux-x86_64.txt
+          gh release upload "$TAG" * --repo "${{ github.repository }}" --clobber
 
   windows-modern:
-    needs: verify
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,9 +138,25 @@ jobs:
         with:
           name: release-windows-modern
           path: dist/release/*
+      - name: Upload Windows assets to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Push-Location dist/release
+          $files = Get-ChildItem -File
+          $files | ForEach-Object {
+            $hash = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content SHA256SUMS-windows-x86_64.txt
+          gh release upload $env:TAG (Get-ChildItem -File).Name --repo "${{ github.repository }}" --clobber
+          Pop-Location
 
   windows-legacy:
-    needs: verify
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -112,9 +174,19 @@ jobs:
         with:
           name: release-windows-legacy
           path: dist/legacy/*.exe
+      - name: Upload legacy Windows assets to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist/legacy
+          sha256sum *.exe > SHA256SUMS-windows-legacy.txt
+          gh release upload "$TAG" *.exe SHA256SUMS-windows-legacy.txt --repo "${{ github.repository }}" --clobber
 
   macos:
-    needs: verify
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -153,33 +225,13 @@ jobs:
         with:
           name: release-macos-${{ matrix.label }}
           path: dist/release/*
-
-  release:
-    needs: [linux-x86_64, windows-modern, windows-legacy, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Upload macOS assets to release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          PRERELEASE_FLAG=""
-          if [[ "$TAG" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
-          # Re-tagging a version must replace its release and stale assets.
-          gh release delete "$TAG" --repo "${{ github.repository }}" --yes || true
-          gh release create "$TAG" release-assets/* \
-            --repo "${{ github.repository }}" \
-            --title "$TAG" \
-            --generate-notes \
-            $PRERELEASE_FLAG
+          cd dist/release
+          shasum -a 256 * > "SHA256SUMS-macos-${{ matrix.label }}.txt"
+          gh release upload "$TAG" * --repo "${{ github.repository }}" --clobber
+
