@@ -184,46 +184,47 @@ jobs:
           sha256sum *.exe > SHA256SUMS-windows-legacy.txt
           gh release upload "$TAG" *.exe SHA256SUMS-windows-legacy.txt --repo "${{ github.repository }}" --clobber
 
+  # One job builds both macOS targets: macOS runners are scarce, so asking
+  # for two of them doubles the queue wait for no benefit.
   macos:
     needs: [verify, create-release]
     if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            label: arm64
-          - target: x86_64-apple-darwin
-            label: x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build macOS CLI, GUI, .app bundle, and .dmg (${{ matrix.label }})
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build macOS CLI, GUI, .app bundles, and .dmgs (arm64 + x86_64)
         run: |
-          cargo build --release --target ${{ matrix.target }}
-          cargo build --release --manifest-path crates/gui/Cargo.toml --target ${{ matrix.target }}
           VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          mkdir -p dist/release dist/tar-stage dist/dmg-stage
-          cp "target/${{ matrix.target }}/release/wifi-auto-login" dist/tar-stage/
-          cp "crates/gui/target/${{ matrix.target }}/release/wifi-auto-login-gui" dist/tar-stage/
-          cp README.md SECURITY.md dist/tar-stage/
-          tar -C dist/tar-stage -czf "dist/release/wifi-auto-login-macos-${{ matrix.label }}.tar.gz" .
+          mkdir -p dist/release
+          for pair in "aarch64-apple-darwin arm64" "x86_64-apple-darwin x86_64"; do
+            set -- $pair
+            TARGET=$1
+            LABEL=$2
+            cargo build --release --target "$TARGET"
+            cargo build --release --manifest-path crates/gui/Cargo.toml --target "$TARGET"
+            rm -rf dist/tar-stage dist/dmg-stage
+            mkdir -p dist/tar-stage dist/dmg-stage
+            cp "target/$TARGET/release/wifi-auto-login" dist/tar-stage/
+            cp "crates/gui/target/$TARGET/release/wifi-auto-login-gui" dist/tar-stage/
+            cp README.md SECURITY.md dist/tar-stage/
+            tar -C dist/tar-stage -czf "dist/release/wifi-auto-login-macos-$LABEL.tar.gz" .
 
-          APP="dist/dmg-stage/Wi-Fi Auto-Login.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "crates/gui/target/${{ matrix.target }}/release/wifi-auto-login-gui" "$APP/Contents/MacOS/"
-          cp "target/${{ matrix.target }}/release/wifi-auto-login" "$APP/Contents/MacOS/"
-          chmod 0755 "$APP/Contents/MacOS/wifi-auto-login-gui" "$APP/Contents/MacOS/wifi-auto-login"
-          sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
-          codesign --force --deep --sign - "$APP"
-          ln -s /Applications dist/dmg-stage/Applications
-          hdiutil create -volname "Wi-Fi Auto-Login" -srcfolder dist/dmg-stage -ov -format UDZO "dist/release/wifi-auto-login-macos-${{ matrix.label }}.dmg"
+            APP="dist/dmg-stage/Wi-Fi Auto-Login.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "crates/gui/target/$TARGET/release/wifi-auto-login-gui" "$APP/Contents/MacOS/"
+            cp "target/$TARGET/release/wifi-auto-login" "$APP/Contents/MacOS/"
+            chmod 0755 "$APP/Contents/MacOS/wifi-auto-login-gui" "$APP/Contents/MacOS/wifi-auto-login"
+            sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+            codesign --force --deep --sign - "$APP"
+            ln -s /Applications dist/dmg-stage/Applications
+            hdiutil create -volname "Wi-Fi Auto-Login" -srcfolder dist/dmg-stage -ov -format UDZO "dist/release/wifi-auto-login-macos-$LABEL.dmg"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.label }}
+          name: release-macos
           path: dist/release/*
       - name: Upload macOS assets to release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -232,6 +233,5 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist/release
-          shasum -a 256 * > "SHA256SUMS-macos-${{ matrix.label }}.txt"
+          shasum -a 256 * > SHA256SUMS-macos.txt
           gh release upload "$TAG" * --repo "${{ github.repository }}" --clobber
-
