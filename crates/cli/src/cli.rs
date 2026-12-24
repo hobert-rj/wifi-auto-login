@@ -15,7 +15,8 @@ use wifi_auto_login_core::config::{AppConfig, WifiProfile};
 use wifi_auto_login_core::logging;
 use wifi_auto_login_core::network;
 use wifi_auto_login_core::platform;
-use wifi_auto_login_core::portal::{do_login, is_logged_in, validate_portal};
+use wifi_auto_login_core::pause::{self, Cooldown};
+use wifi_auto_login_core::portal::{do_login, do_logout, is_logged_in, validate_portal};
 use wifi_auto_login_core::util::{base64_encode, sanitize_display, sanitize_user_input};
 
 pub fn run(args: &[String]) {
@@ -50,6 +51,9 @@ pub fn run(args: &[String]) {
         "--status" => print_status(),
         "--diagnostics" => print_diagnostics(),
         "--test" => test_login(args.get(2).map(String::as_str)),
+        "--logout" => logout(args),
+        "--pause" => pause_command(args),
+        "--resume" => resume_command(),
         "--tui" => crate::tui::run(),
         "--gui" => open_gui_or_tui(),
         "--help" | "-h" => print_help(),
@@ -115,6 +119,10 @@ fn print_help() {
     println!("  --daemon-stop-system               Stop and disable system-wide background service");
     println!("  --status                           Display current connection and daemon status");
     println!("  --test [ssid]                      Perform immediate one-shot auto-login");
+    println!("  --logout [ssid] [--cooldown <t>]   Log out of the portal and pause retries");
+    println!("                                     (default cooldown 5m; 0 = until --resume)");
+    println!("  --pause [--cooldown <t>]           Pause auto-login retries (default 5m)");
+    println!("  --resume                           End a logout cooldown / pause now");
     println!("  --scan                             List all visible and saved Wi-Fi SSIDs");
     println!("  --auto-detect                      Print auto-detected default gateway URL");
     println!("  --save-profile <ssid> <user> [url] Configure credentials (password from stdin)");
@@ -377,6 +385,9 @@ fn run_helper_captured(args: &[String]) {
             | "--daemon-stop-system"
             | "--dump-log"
             | "--test"
+            | "--logout"
+            | "--pause"
+            | "--resume"
     );
     if !allowed {
         eprintln!("Disallowed helper subcommand: {}", sanitize_display(subcommand));
@@ -507,6 +518,14 @@ fn print_status() {
     println!("Current SSID   : {}", sanitize_display(&current));
     println!("Daemon Running : {}", if running { "YES" } else { "NO" });
     println!("Daemon Scope   : {}", scope);
+    let pause_state = pause::pause_state();
+    if !pause_state.is_paused() && system_running && !platform::is_elevated() {
+        // The system pause file is root-only; an unprivileged status cannot
+        // see it and must not claim "not paused" for the system daemon.
+        println!("Auto-login     : unknown for system scope (run: sudo wifi-auto-login --status)");
+    } else {
+        println!("Auto-login     : {}", pause_state.describe());
+    }
     match config {
         Ok(config) => {
             println!("Configured Networks: {}", config.profiles.len());
@@ -551,6 +570,116 @@ fn test_login(requested_ssid: Option<&str>) {
     } else {
         eprintln!("Auto-login failed on '{}'.", sanitize_display(&ssid));
         std::process::exit(1);
+    }
+}
+
+/// Parses `[ssid] [--cooldown <t>|--cooldown=<t>]`. SSID is optional: with
+/// one configured network (or while connected to it) it is picked for you.
+fn parse_cooldown_args(args: &[String], usage: &str) -> (Option<String>, Cooldown) {
+    let mut ssid: Option<String> = None;
+    let mut cooldown = Cooldown::default();
+    let mut iter = args[2..].iter();
+    let mut positional_only = false;
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+        } else if !positional_only && arg == "--cooldown" {
+            let Some(value) = iter.next() else {
+                eprintln!("Usage: {}", usage);
+                std::process::exit(1);
+            };
+            cooldown = parse_cooldown_or_exit(value);
+        } else if !positional_only && arg.starts_with("--cooldown=") {
+            cooldown = parse_cooldown_or_exit(&arg["--cooldown=".len()..]);
+        } else if (!positional_only && arg.starts_with("--")) || ssid.is_some() {
+            eprintln!("Usage: {}", usage);
+            std::process::exit(1);
+        } else {
+            ssid = Some(arg.clone());
+        }
+    }
+    (ssid, cooldown)
+}
+
+fn parse_cooldown_or_exit(value: &str) -> Cooldown {
+    match pause::parse_cooldown(value) {
+        Ok(cooldown) => cooldown,
+        Err(error) => {
+            eprintln!("Error: {}", error);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn logout(args: &[String]) {
+    let (ssid, cooldown) = parse_cooldown_args(
+        args,
+        "wifi-auto-login --logout [ssid] [--cooldown 5m|300s|1h|0]",
+    );
+    let Some(config) = load_config() else {
+        std::process::exit(1);
+    };
+    let current_ssid = platform::get_current_ssid();
+    let profile = match config.select_profile(ssid.as_deref(), current_ssid.as_deref()) {
+        Ok(profile) => profile.clone(),
+        Err(error) => {
+            eprintln!("Error: {}", error);
+            std::process::exit(1);
+        }
+    };
+
+    // Pause first: if logout ran first, the daemon could retake the freed
+    // slot on its next cycle before the cooldown was written.
+    if let Err(error) = pause::set_pause(cooldown) {
+        eprintln!("Error: cannot set logout cooldown: {}", error);
+        std::process::exit(1);
+    }
+    println!(
+        "Auto-login paused ({}); logging out of '{}'...",
+        cooldown.describe(),
+        sanitize_display(&profile.ssid)
+    );
+
+    if do_logout(&profile) {
+        println!(
+            "Logged out of '{}'. Slot freed; retries stay paused ({}).",
+            sanitize_display(&profile.ssid),
+            cooldown.describe()
+        );
+    } else {
+        eprintln!(
+            "Logout failed on '{}' (portal unreachable or still logged in). \
+             Retries remain paused ({}); run --resume to retry login.",
+            sanitize_display(&profile.ssid),
+            cooldown.describe()
+        );
+        std::process::exit(1);
+    }
+}
+
+fn pause_command(args: &[String]) {
+    let (ssid, cooldown) =
+        parse_cooldown_args(args, "wifi-auto-login --pause [--cooldown 5m|300s|1h|0]");
+    if ssid.is_some() {
+        eprintln!("Usage: wifi-auto-login --pause [--cooldown 5m|300s|1h|0]");
+        std::process::exit(1);
+    }
+    match pause::set_pause(cooldown) {
+        Ok(_) => println!("Auto-login paused ({}).", cooldown.describe()),
+        Err(error) => {
+            eprintln!("Error: cannot set pause: {}", error);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn resume_command() {
+    match pause::clear_pause() {
+        Ok(()) => println!("Auto-login resumed; daemon will retry on its next cycle."),
+        Err(error) => {
+            eprintln!("Error: cannot clear pause: {}", error);
+            std::process::exit(1);
+        }
     }
 }
 

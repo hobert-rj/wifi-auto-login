@@ -8,8 +8,9 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wifi_auto_login_core::config::{AppConfig, WifiProfile, MAX_INTERVAL_SEC, MIN_INTERVAL_SEC};
 use wifi_auto_login_core::network::scan_all_ssids;
+use wifi_auto_login_core::pause::{self, Cooldown};
 use wifi_auto_login_core::platform;
-use wifi_auto_login_core::portal::{do_login, is_logged_in, validate_portal};
+use wifi_auto_login_core::portal::{do_login, do_logout, is_logged_in, validate_portal};
 use wifi_auto_login_core::util::{sanitize_display, sanitize_user_input};
 
 static ANSI: AtomicBool = AtomicBool::new(false);
@@ -28,6 +29,8 @@ pub fn run() {
             "4" => toggle_daemon(daemon_active),
             "5" => view_logs(),
             "6" => configure_settings(),
+            "7" => logout(),
+            "8" => resume(),
             "0" | "q" | "exit" => break,
             _ => {}
         }
@@ -125,6 +128,13 @@ fn print_dashboard() -> bool {
     } else {
         println!(" Background Service   : {}", style("1;31", "[STOPPED]"));
     }
+    let pause_state = pause::pause_state();
+    if pause_state.is_paused() {
+        println!(
+            " Auto-Login           : {}",
+            style("1;33", &format!("[PAUSED] {}", pause_state.describe()))
+        );
+    }
     println!(
         "{}",
         style(
@@ -156,6 +166,8 @@ fn print_dashboard() -> bool {
     }
     println!("   [5] View Recent Service Logs");
     println!("   [6] Settings (check interval)");
+    println!("   [7] Logout from Portal (pause retries, default 5m cooldown)");
+    println!("   [8] Resume Auto-Login (end cooldown now)");
     println!("   [0] Exit");
     println!("{}", style("1;36", rule));
 
@@ -559,7 +571,7 @@ pub(crate) fn test_login() {
                     )
                 ),
             }
-            match choose_profile(&config) {
+            match choose_profile(&config, "test") {
                 Some(profile) => profile,
                 None => {
                     read_line("Press Enter...");
@@ -573,7 +585,7 @@ pub(crate) fn test_login() {
     read_line("Press Enter to continue...");
 }
 
-fn choose_profile(config: &AppConfig) -> Option<WifiProfile> {
+fn choose_profile(config: &AppConfig, action: &str) -> Option<WifiProfile> {
     if config.profiles.is_empty() {
         println!("No networks are configured yet.");
         return None;
@@ -584,7 +596,7 @@ fn choose_profile(config: &AppConfig) -> Option<WifiProfile> {
     for (index, profile) in profiles.iter().enumerate() {
         println!("  [{}] {}", index + 1, sanitize_display(&profile.ssid));
     }
-    let selection = read_line("Select a network to test (or 0 to cancel): ");
+    let selection = read_line(&format!("Select a network to {} (or 0 to cancel): ", action));
     let index = selection.parse::<usize>().ok()?;
     profiles
         .get(index.checked_sub(1)?)
@@ -628,6 +640,101 @@ fn run_test(profile: &WifiProfile) {
             );
         }
     }
+}
+
+fn logout() {
+    let config = match AppConfig::load() {
+        Ok(config) => config,
+        Err(error) => {
+            println!(
+                "{}",
+                style("1;31", &format!("Cannot load configuration: {}", error))
+            );
+            read_line("Press Enter...");
+            return;
+        }
+    };
+
+    // SSID is optional: connected network, else the only enabled profile.
+    let current_ssid = platform::get_current_ssid();
+    let profile = match config.select_profile(None, current_ssid.as_deref()) {
+        Ok(profile) => profile.clone(),
+        Err(_) => match choose_profile(&config, "log out of") {
+            Some(profile) => profile,
+            None => {
+                read_line("Press Enter...");
+                return;
+            }
+        },
+    };
+
+    let input = read_line("Cooldown before retries resume [5m] (e.g. 15m, 1h, 0 = until resume): ");
+    let cooldown = if input.is_empty() {
+        Cooldown::default()
+    } else {
+        match pause::parse_cooldown(&input) {
+            Ok(cooldown) => cooldown,
+            Err(error) => {
+                println!("{}", style("1;31", &error));
+                read_line("Press Enter...");
+                return;
+            }
+        }
+    };
+
+    // Pause first so the daemon cannot retake the freed slot.
+    if let Err(error) = pause::set_pause(cooldown) {
+        println!(
+            "{}",
+            style("1;31", &format!("Cannot set logout cooldown: {}", error))
+        );
+        read_line("Press Enter...");
+        return;
+    }
+    println!(
+        "Auto-login paused ({}); logging out of '{}'...",
+        cooldown.describe(),
+        sanitize_display(&profile.ssid)
+    );
+    if do_logout(&profile) {
+        println!(
+            "{}",
+            style(
+                "1;32",
+                &format!(
+                    "Logged out of '{}'. Slot freed; retries stay paused ({}).",
+                    sanitize_display(&profile.ssid),
+                    cooldown.describe()
+                )
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            style(
+                "1;31",
+                "Logout failed (portal unreachable or still logged in). Retries remain paused; use [8] to resume."
+            )
+        );
+    }
+    read_line("Press Enter to continue...");
+}
+
+fn resume() {
+    match pause::clear_pause() {
+        Ok(()) => println!(
+            "{}",
+            style(
+                "1;32",
+                "Auto-login resumed; daemon will retry on its next cycle."
+            )
+        ),
+        Err(error) => println!(
+            "{}",
+            style("1;31", &format!("Cannot clear pause: {}", error))
+        ),
+    }
+    read_line("Press Enter to continue...");
 }
 
 pub(crate) fn view_logs() {

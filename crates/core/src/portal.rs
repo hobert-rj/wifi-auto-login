@@ -22,6 +22,7 @@ const LOGIN_SETTLE_DELAY: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const STATUS_PATH: &str = "/status";
 const LOGIN_PATH: &str = "/login";
+const LOGOUT_PATH: &str = "/logout?erase-cookie=on";
 const LOGIN_DESTINATION: &str = "http://www.google.com";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +266,30 @@ pub fn do_login(profile: &WifiProfile) -> bool {
     }
 }
 
+/// Logs this machine's portal session out, freeing its slot for another
+/// device. `erase-cookie=on` stops MikroTik cookie auto-login from silently
+/// signing the same browser/machine back in. Callers that also run the
+/// daemon must set the logout cooldown first (see `crate::pause`), or the
+/// daemon will retake the slot on its next cycle.
+///
+/// Returns true only when the portal answered the logout request and a
+/// follow-up `/status` no longer reports a logged-in session.
+pub fn do_logout(profile: &WifiProfile) -> bool {
+    match direct_http_request(&profile.portal_host, "GET", LOGOUT_PATH, None) {
+        Ok(_) => {
+            std::thread::sleep(LOGIN_SETTLE_DELAY);
+            !is_logged_in(&profile.portal_host)
+        }
+        Err(error) => {
+            log_message(
+                &format!("Direct Wi-Fi logout error on '{}': {}", profile.ssid, error),
+                "ERROR",
+            );
+            false
+        }
+    }
+}
+
 fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr, Box<dyn std::error::Error>> {
     if let Ok(address) = host.parse::<Ipv4Addr>() {
         return Ok(address);
@@ -425,6 +450,40 @@ mod tests {
 
         assert!(response.contains("302 Found"));
         assert!(server.join().unwrap(), "client followed a redirect");
+    }
+
+    #[test]
+    fn logout_request_uses_erase_cookie_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let read = socket.read(&mut buffer).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nYou have logged out")
+                .unwrap();
+            String::from_utf8_lossy(&buffer[..read]).to_string()
+        });
+
+        let endpoint = PortalEndpoint {
+            scheme: Scheme::Http,
+            host: "127.0.0.1".to_string(),
+            port: address.port(),
+            explicit_port: true,
+        };
+        let response = send_http(
+            &endpoint,
+            "GET",
+            LOGOUT_PATH,
+            None,
+            Some(Ipv4Addr::LOCALHOST),
+        )
+        .unwrap();
+        let request = server.join().unwrap();
+
+        assert!(response.contains("logged out"));
+        assert!(request.starts_with("GET /logout?erase-cookie=on HTTP/1.1\r\n"));
     }
 
     #[test]

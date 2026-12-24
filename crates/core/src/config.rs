@@ -222,6 +222,57 @@ impl AppConfig {
         write_atomic(path, rendered.as_bytes())
     }
 
+    /// Picks the profile a one-shot command (test/login/logout) should use.
+    ///
+    /// SSID is optional: an explicit SSID wins, then the currently connected
+    /// SSID, then the only enabled profile (the common one-network case).
+    /// With several enabled profiles and no match, the caller must name one.
+    pub fn select_profile(
+        &self,
+        requested_ssid: Option<&str>,
+        current_ssid: Option<&str>,
+    ) -> Result<&WifiProfile, String> {
+        if let Some(ssid) = requested_ssid {
+            return self
+                .profiles
+                .values()
+                .find(|profile| profile.ssid.eq_ignore_ascii_case(ssid))
+                .ok_or_else(|| format!("Network '{}' is not configured in config.ini.", ssid));
+        }
+        if let Some(ssid) = current_ssid {
+            if let Some(profile) = self
+                .profiles
+                .values()
+                .find(|profile| profile.ssid.eq_ignore_ascii_case(ssid))
+            {
+                return Ok(profile);
+            }
+        }
+        let enabled: Vec<&WifiProfile> = self
+            .profiles
+            .values()
+            .filter(|profile| profile.enabled)
+            .collect();
+        match enabled.len() {
+            1 => Ok(enabled[0]),
+            0 if self.profiles.len() == 1 => Ok(self.profiles.values().next().unwrap()),
+            0 if self.profiles.is_empty() => {
+                Err("No networks are configured yet.".to_string())
+            }
+            0 => Err(
+                "All configured networks are disabled; name one explicitly.".to_string(),
+            ),
+            _ => Err(format!(
+                "Several networks are configured ({}); name one explicitly.",
+                enabled
+                    .iter()
+                    .map(|profile| profile.ssid.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !(MIN_INTERVAL_SEC..=MAX_INTERVAL_SEC).contains(&self.interval_sec) {
             return Err(format!(
@@ -826,6 +877,38 @@ mod tests {
         assert_eq!(config.profiles["office-wifi"].ssid, "Office-WiFi");
         assert_eq!(config.profiles["office-wifi"].username, "alice");
         assert_eq!(config.profiles["cafe"].portal_host, "http://192.168.1.1");
+    }
+
+    #[test]
+    fn select_profile_makes_ssid_optional_for_one_network() {
+        let mut config = AppConfig::default();
+        config.profiles.insert(
+            "home".to_string(),
+            test_profile("Home", "alice", "secret", "http://10.0.0.1"),
+        );
+        // One enabled profile: no SSID needed, connected or not.
+        assert_eq!(config.select_profile(None, None).unwrap().ssid, "Home");
+        assert_eq!(
+            config.select_profile(None, Some("Other")).unwrap().ssid,
+            "Home"
+        );
+        assert_eq!(
+            config.select_profile(Some("home"), None).unwrap().ssid,
+            "Home"
+        );
+        assert!(config.select_profile(Some("Nope"), None).is_err());
+
+        config.profiles.insert(
+            "cafe".to_string(),
+            test_profile("Cafe", "bob", "pw", "http://10.0.0.2"),
+        );
+        // Several enabled: connected SSID picks, otherwise must name one.
+        assert_eq!(
+            config.select_profile(None, Some("Cafe")).unwrap().ssid,
+            "Cafe"
+        );
+        assert!(config.select_profile(None, None).is_err());
+        assert!(config.select_profile(None, Some("Other")).is_err());
     }
 
     #[test]

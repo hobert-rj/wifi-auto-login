@@ -21,8 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wifi_auto_login_core::config::{AppConfig, WifiProfile, MAX_INTERVAL_SEC, MIN_INTERVAL_SEC};
 use wifi_auto_login_core::logging;
+use wifi_auto_login_core::pause;
 use wifi_auto_login_core::platform;
-use wifi_auto_login_core::portal::{do_login, validate_portal};
+use wifi_auto_login_core::portal::{do_login, do_logout, validate_portal};
 use wifi_auto_login_core::util::{sanitize_display, sanitize_user_input, truncate_display};
 
 slint::include_modules!();
@@ -539,6 +540,154 @@ fn register_callbacks(ui: &AppWindow, state: Arc<Mutex<GuiState>>) {
                 Ok("Portal login successful.".to_string())
             } else {
                 Err("Login failed. Check the portal URL and credentials.".to_string())
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok(message) => show_alert(&ui, AlertKind::Success, &message),
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_logout = Arc::clone(&state);
+    ui.on_logout(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (scope, base, current_ssid, ssid_redacted) = {
+            let state = state_logout.lock().unwrap();
+            let base = state
+                .selected_key
+                .as_ref()
+                .and_then(|key| state.config_for(state.selected_scope)?.profiles.get(key))
+                .cloned();
+            (
+                state.selected_scope,
+                base,
+                state.current_ssid.clone(),
+                state.ssid_redacted,
+            )
+        };
+
+        let ssid = sanitize_user_input(&ui.get_edit_ssid(), true);
+        if ssid.is_empty() {
+            show_alert(&ui, AlertKind::Error, "Select a network first.");
+            return;
+        }
+        if !can_use_active_wifi(current_ssid.as_deref(), &ssid, ssid_redacted) {
+            show_alert(
+                &ui,
+                AlertKind::Error,
+                &format!(
+                    "Connect to \"{}\" first. Portal logout needs the live connection.",
+                    ssid
+                ),
+            );
+            return;
+        }
+        let cooldown_text = {
+            let text = ui.get_edit_cooldown().trim().to_string();
+            if text.is_empty() {
+                "5m".to_string()
+            } else {
+                text
+            }
+        };
+        let cooldown = match pause::parse_cooldown(&cooldown_text) {
+            Ok(cooldown) => cooldown,
+            Err(error) => {
+                show_alert(&ui, AlertKind::Error, &error);
+                return;
+            }
+        };
+
+        // System scope must pause the system daemon, so it always goes
+        // through the elevated helper with the saved profile.
+        let profile = if scope == Scope::System {
+            match base {
+                Some(profile) => profile,
+                None => {
+                    show_alert(&ui, AlertKind::Error, "Save the system profile first.");
+                    return;
+                }
+            }
+        } else {
+            match profile_from_editor(&ui, base.as_ref()) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    show_alert(&ui, AlertKind::Error, &error);
+                    return;
+                }
+            }
+        };
+
+        set_busy(&ui, true);
+        show_alert(
+            &ui,
+            AlertKind::Info,
+            &format!("Logging out, pausing retries ({})...", cooldown.describe()),
+        );
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let result = if scope == Scope::System {
+                run_helper(&[
+                    "--logout",
+                    profile.ssid.as_str(),
+                    "--cooldown",
+                    cooldown_text.trim(),
+                ])
+                .map(|output| output.trim().to_string())
+            } else {
+                // Pause first so the personal daemon cannot retake the slot.
+                match pause::set_pause(cooldown) {
+                    Ok(_) if do_logout(&profile) => Ok(format!(
+                        "Logged out of '{}'. Slot freed; retries stay paused ({}).",
+                        profile.ssid,
+                        cooldown.describe()
+                    )),
+                    Ok(_) => Err(
+                        "Logout failed (portal unreachable or still logged in). Retries remain paused; use Resume to retry login."
+                            .to_string(),
+                    ),
+                    Err(error) => Err(format!("Cannot set logout cooldown: {}", error)),
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_busy(&ui, false);
+                match result {
+                    Ok(message) => show_alert(&ui, AlertKind::Success, &message),
+                    Err(error) => show_alert(&ui, AlertKind::Error, &error),
+                }
+            });
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state_resume = Arc::clone(&state);
+    ui.on_resume_login(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let scope = state_resume.lock().unwrap().selected_scope;
+        set_busy(&ui, true);
+        show_alert(&ui, AlertKind::Info, "Resuming auto-login...");
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let result = if scope == Scope::System {
+                run_helper(&["--resume"]).map(|output| output.trim().to_string())
+            } else {
+                pause::clear_pause()
+                    .map(|_| "Auto-login resumed; daemon will retry on its next cycle.".to_string())
+                    .map_err(|error| format!("Cannot clear pause: {}", error))
             };
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = weak.upgrade() else {

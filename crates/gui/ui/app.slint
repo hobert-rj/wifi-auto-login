@@ -44,6 +44,7 @@ export component AppWindow inherits Window {
     in-out property <bool> edit-enabled: true;
     in-out property <bool> edit-system-scope: false;
     in-out property <int> interval-sec: 15;
+    in-out property <string> edit-cooldown: "5m";
 
     in-out property <bool> can-system-scope: false;
     in-out property <bool> busy: false;
@@ -73,6 +74,8 @@ export component AppWindow inherits Window {
     callback save();
     callback delete-profile();
     callback test-login();
+    callback logout();
+    callback resume-login();
     callback toggle-daemon();
     callback apply-interval();
     callback detect-portal();
@@ -715,6 +718,22 @@ export component AppWindow inherits Window {
                                 text: "Test login";
                                 enabled: root.is-current && !root.busy;
                                 clicked => { root.test-login(); }
+                            }
+                            LineEdit {
+                                width: 58px;
+                                text <=> root.edit-cooldown;
+                                placeholder-text: "5m";
+                                enabled: !root.busy;
+                            }
+                            Button {
+                                text: "Logout";
+                                enabled: root.is-current && !root.busy;
+                                clicked => { root.logout(); }
+                            }
+                            Button {
+                                text: "Resume";
+                                enabled: !root.busy;
+                                clicked => { root.resume-login(); }
                             }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                             if root.busy: Spinner {

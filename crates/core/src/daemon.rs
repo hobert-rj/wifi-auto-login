@@ -2,6 +2,7 @@
 
 use crate::config::{AppConfig, WifiProfile, DEFAULT_INTERVAL_SEC};
 use crate::logging::log_message;
+use crate::pause::{self, PauseState};
 use crate::platform;
 use crate::portal::{do_login, is_logged_in, parse_endpoint, validate_portal};
 use std::thread;
@@ -16,6 +17,7 @@ struct DaemonState {
     last_warnings: Vec<String>,
     session_inactive: bool,
     yielded_ssid: String,
+    pause_logged: String,
 }
 
 /// Runs forever, reloading the configuration on every cycle so newly saved
@@ -58,6 +60,43 @@ pub fn run() {
                 log_message(warning, "WARN");
             }
             state.last_warnings = config.warnings.clone();
+        }
+
+        // Logout cooldown: never retry login while paused, or the daemon
+        // would immediately retake the slot the user just freed.
+        match pause::pause_state() {
+            PauseState::NotPaused => {
+                if !state.pause_logged.is_empty() {
+                    log_message("Logout cooldown ended; auto-login resumed.", "INFO");
+                    state.pause_logged.clear();
+                }
+            }
+            paused => {
+                platform::clear_user_ssid_claim();
+                state.yielded_ssid.clear();
+                // Log once per pause kind; the remaining time changes every
+                // cycle and must not spam the log.
+                let kind = match paused {
+                    PauseState::Timed(_) => "timed",
+                    _ => "until-resume",
+                };
+                if state.pause_logged != kind {
+                    log_message(
+                        &format!("Auto-login {}; not retrying login.", paused.describe()),
+                        "INFO",
+                    );
+                    state.pause_logged = kind.to_string();
+                }
+                // Wake when the cooldown ends, not up to a full interval late.
+                let wait = match paused {
+                    PauseState::Timed(remaining) => {
+                        remaining.min(config.interval_sec.max(MIN_INTERVAL_SEC)).max(1)
+                    }
+                    _ => config.interval_sec.max(MIN_INTERVAL_SEC),
+                };
+                thread::sleep(Duration::from_secs(wait));
+                continue;
+            }
         }
 
         if !config.profiles.values().any(|profile| profile.enabled) {
@@ -203,6 +242,12 @@ fn handle_configured_profile(profile: &WifiProfile, interval_sec: u64, state: &m
     }
 
     if !is_logged_in(&profile.portal_host) {
+        // Re-check right before logging in: a --logout may have set the
+        // cooldown while this cycle was checking status, and logging in
+        // now would retake the slot it just freed.
+        if pause::pause_state().is_paused() {
+            return;
+        }
         log_message(
             &format!(
                 "Captive portal detected on '{}'. Initiating auto-login for user '{}'...",

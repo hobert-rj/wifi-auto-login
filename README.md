@@ -155,6 +155,16 @@ Everyday commands:
 ```text
 wifi-auto-login --status                   Show current Wi-Fi, portal URL, and service state
 wifi-auto-login --test [ssid]              Run an immediate one-shot login
+wifi-auto-login --logout [ssid] [--cooldown 5m]
+                                           Log out of the portal, freeing this device's
+                                           slot, and pause auto-login retries for the
+                                           cooldown (default 5m; 300s/1h work too,
+                                           0 = paused until --resume). SSID is optional
+                                           with one configured network. Run elevated
+                                           (sudo) for System-wide profiles, so the
+                                           cooldown applies to the system daemon.
+wifi-auto-login --pause [--cooldown 5m]    Pause auto-login retries without logging out
+wifi-auto-login --resume                   End a logout cooldown / pause now
 wifi-auto-login --scan                     List visible and saved Wi-Fi networks
 wifi-auto-login --list-profiles            List saved network profiles
 wifi-auto-login --save-profile <ssid> <user> [url]

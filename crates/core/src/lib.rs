@@ -7,6 +7,7 @@ pub mod config;
 pub mod daemon;
 pub mod logging;
 pub mod network;
+pub mod pause;
 pub mod platform;
 pub mod portal;
 pub mod util;
