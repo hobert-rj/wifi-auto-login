@@ -155,6 +155,7 @@ pub fn install_panic_hook() {
             if let Some(stty) = stty_path() {
                 let _ = Command::new(stty)
                     .arg("echo")
+                    .stdin(Stdio::inherit())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -174,6 +175,7 @@ impl Drop for EchoGuard {
     fn drop(&mut self) {
         let _ = Command::new(self.stty)
             .arg(&self.state)
+            .stdin(Stdio::inherit())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -198,9 +200,13 @@ pub fn read_password(prompt: &str) -> Result<String, String> {
         return read_stdin_line();
     }
 
+    // stty acts on its stdin, and Command defaults child stdin to null:
+    // every stty call here must inherit the terminal explicitly, or
+    // `stty -g` fails with "stdin is not a terminal".
     let stty = stty_path().ok_or("cannot find stty to disable terminal echo")?;
     let output = Command::new(stty)
         .arg("-g")
+        .stdin(Stdio::inherit())
         .output()
         .map_err(|error| format!("cannot read terminal state: {}", error))?;
     if !output.status.success() {
@@ -220,6 +226,7 @@ pub fn read_password(prompt: &str) -> Result<String, String> {
     let guard = EchoGuard { stty, state };
     let status = Command::new(stty)
         .arg("-echo")
+        .stdin(Stdio::inherit())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
